@@ -32,3 +32,15 @@ def test_web_assets_exist():
     with open(os.path.join(web, "panel.html"), encoding="utf-8") as handle:
         html = handle.read()
     assert "/* INLINE_PANEL_JS */" in html  # panel.py inlines the JS here
+
+
+def test_panel_html_is_theme_aware():
+    """Regression test for the white-on-cream bug: the panel must style
+    itself with Anki's theme variables (--fg, --canvas, ...) instead of
+    hardcoded light backgrounds that become unreadable in dark mode."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "mistral_tutor", "web", "panel.html"), encoding="utf-8") as handle:
+        html = handle.read()
+    assert "var(--fg" in html
+    assert "var(--canvas" in html
+    assert "#fff8e1" not in html  # the hardcoded cream background that broke dark mode
