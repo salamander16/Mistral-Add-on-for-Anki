@@ -6,7 +6,7 @@ menu-bar title search, and return None (with a visible warning at the call
 site) rather than failing silently.
 """
 
-from mistral_tutor import _find_tools_menu
+from mistral_tutor import _find_tools_menu, _make_explain_link, _register_toolbar_hook
 
 
 class FakeMenu:
@@ -78,3 +78,75 @@ def test_find_tools_menu_returns_none_when_missing():
     assert _find_tools_menu(FakeMw(form=None, menu_tools=None, menubar=bar)) is None
     assert _find_tools_menu(FakeMw()) is None
     assert _find_tools_menu(object()) is None
+
+
+# ---------------------------------------------------------------------------
+# Toolbar hook registration across Anki versions (26.11 renamed the hook)
+# ---------------------------------------------------------------------------
+
+
+class FakeHook:
+    def __init__(self, fail=False):
+        self.handlers = []
+        self.fail = fail
+
+    def append(self, handler):
+        if self.fail:
+            raise RuntimeError("hook error")
+        self.handlers.append(handler)
+
+
+class FakeHooks:
+    def __init__(self, **kwargs):
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+
+def test_register_toolbar_hook_prefers_new_hook():
+    new, old = FakeHook(), FakeHook()
+    hooks = FakeHooks(top_toolbar_did_init_links=new, top_toolbar_did_init_append=old)
+    assert _register_toolbar_hook(hooks, "new_handler", "old_handler", lambda m: None) is True
+    assert new.handlers == ["new_handler"]
+    assert old.handlers == []
+
+
+def test_register_toolbar_hook_falls_back_to_old_hook():
+    old = FakeHook()
+    hooks = FakeHooks(top_toolbar_did_init_append=old)  # pre-26.11 Anki
+    assert _register_toolbar_hook(hooks, "new_handler", "old_handler", lambda m: None) is True
+    assert old.handlers == ["old_handler"]
+
+
+def test_register_toolbar_hook_falls_back_when_new_hook_fails():
+    new, old = FakeHook(fail=True), FakeHook()
+    hooks = FakeHooks(top_toolbar_did_init_links=new, top_toolbar_did_init_append=old)
+    warnings = []
+    assert _register_toolbar_hook(hooks, "n", "o", warnings.append) is True
+    assert old.handlers == ["o"]
+    assert any("top_toolbar_did_init_links" in w for w in warnings)
+
+
+def test_register_toolbar_hook_returns_false_when_no_hook_exists():
+    assert _register_toolbar_hook(FakeHooks(), "n", "o", lambda m: None) is False
+    assert _register_toolbar_hook(object(), "n", "o", lambda m: None) is False
+
+
+def test_make_explain_link_uses_create_link():
+    calls = []
+
+    class FakeToolbar:
+        def create_link(self, cmd, label, func, tip=None, id=None):
+            calls.append((cmd, label, func, tip, id))
+            return "<a>link</a>"
+
+    def on_explain():
+        pass
+
+    link = _make_explain_link(FakeToolbar(), on_explain)
+    assert link == "<a>link</a>"
+    cmd, label, func, tip, link_id = calls[0]
+    assert cmd == "mistral_tutor_explain"
+    assert label == "Explain"
+    assert func is on_explain
+    assert link_id == "mistral_tutor_explain"
+    assert "Ctrl+Shift+E" in tip

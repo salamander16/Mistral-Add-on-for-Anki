@@ -97,6 +97,43 @@ def _find_tools_menu(mw):
     return None
 
 
+def _make_explain_link(toolbar, on_explain) -> str:
+    """Build the toolbar Explain link (Anki 26.11+ create_link API).
+
+    create_link(cmd, label, func, tip=None, id=None) returns an HTML link
+    that fires pycmd(cmd) on click, with func as the handler."""
+    return toolbar.create_link(
+        "mistral_tutor_explain",
+        "Explain",
+        on_explain,
+        tip="Explain this card with Mistral Tutor (Ctrl+Shift+E)",
+        id="mistral_tutor_explain",
+    )
+
+
+def _register_toolbar_hook(hooks, on_links, on_init, warn) -> bool:
+    """Register the top-toolbar hook across Anki versions.
+
+    Anki 26.11+ exposes ``top_toolbar_did_init_links(links, toolbar)``;
+    older versions expose ``top_toolbar_did_init_append(toolbar)`` (removed
+    in 26.11). Returns True when a hook was registered."""
+    new_hook = getattr(hooks, "top_toolbar_did_init_links", None)
+    if new_hook is not None:
+        try:
+            new_hook.append(on_links)
+            return True
+        except Exception as exc:
+            warn(f"could not register top_toolbar_did_init_links: {exc}")
+    old_hook = getattr(hooks, "top_toolbar_did_init_append", None)
+    if old_hook is not None:
+        try:
+            old_hook.append(on_init)
+            return True
+        except Exception as exc:
+            warn(f"could not register top_toolbar_did_init_append: {exc}")
+    return False
+
+
 class MistralTutorAddOn:
     """The controller that wires everything together when the add-on loads.
     It is the only class that knows all the others (class diagram 3.1)."""
@@ -216,15 +253,29 @@ class MistralTutorAddOn:
                 except Exception as exc:
                     _warn(f"could not add menu entry {label!r}: {exc}")
 
-        # Top toolbar button (Anki 24.11+ hook). The exact add_button
-        # signature has varied between Anki versions, so this is defensive:
-        # if it fails, the menu entries, panel button and shortcuts still work.
+        # Top toolbar button. The hook API changed in Anki 26.11:
+        # - 26.11+: top_toolbar_did_init_links(links, toolbar), with links
+        #   built by toolbar.create_link(cmd, label, func, tip, id)
+        # - older: top_toolbar_did_init_append(toolbar) + add_button(...)
+        # Register whichever exists; if neither does, the Tools menu
+        # entries, shortcuts and panel button still work.
+        if not _register_toolbar_hook(
+            gui_hooks, self._on_top_toolbar_links, self._on_top_toolbar_init, _warn
+        ):
+            _warn(
+                "no supported top-toolbar hook found; "
+                "use Ctrl+Shift+E, the Tools menu, or the panel button"
+            )
+
+    def _on_top_toolbar_links(self, links, toolbar) -> None:
+        """Anki 26.11+ hook: append an HTML link built by create_link()."""
         try:
-            gui_hooks.top_toolbar_did_init_append(self._on_top_toolbar_init)
+            links.append(_make_explain_link(toolbar, self.on_explain))
         except Exception as exc:
-            _warn(f"could not register toolbar hook: {exc}")
+            _warn(f"could not add toolbar link: {exc}; use Ctrl+Shift+E or the Tools menu")
 
     def _on_top_toolbar_init(self, toolbar) -> None:
+        """Pre-26.11 hook: toolbar.add_button(...) (signature has varied)."""
         try:
             toolbar.add_button(
                 icon=None,
