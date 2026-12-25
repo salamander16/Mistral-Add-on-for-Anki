@@ -17,8 +17,10 @@ so the package can be smoke-tested and scanned without an Anki runtime.
 
 from __future__ import annotations
 
+import functools
 import os
 import sys
+import traceback
 from typing import Optional, Tuple
 
 from .api import (  # noqa: E402
@@ -69,6 +71,21 @@ def _warn(message: str) -> None:
     it). Failures must never be silent — silent excepts made the Tools menu
     bug undiagnosable."""
     print(f"Mistral Tutor: {message}", file=sys.stderr)
+
+
+def _guard(fn):
+    """Wrap an Anki-facing callback so an exception logs a full traceback
+    to the console instead of surfacing as an opaque error dialog."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            _warn(f"error in {getattr(fn, '__name__', fn)}:\n{traceback.format_exc()}")
+        return None
+
+    return wrapper
 
 
 def _find_tools_menu(mw):
@@ -203,10 +220,10 @@ class MistralTutorAddOn:
             mw,
             history_storage=self.history_storage,
             explain_storage=self.explain_storage,
-            on_user_message=self.on_user_message,
-            on_regenerate=self.on_regenerate,
-            on_stop=self.on_stop,
-            on_settings=self.open_settings,
+            on_user_message=_guard(self.on_user_message),
+            on_regenerate=_guard(self.on_regenerate),
+            on_stop=_guard(self.on_stop),
+            on_settings=_guard(self.open_settings),
         )
 
         # Reviewer state.
@@ -219,12 +236,12 @@ class MistralTutorAddOn:
         # Add-ons list "Config" button -> our settings dialog (Anki's
         # setConfigAction API). Also ship config.json with the defaults so
         # getConfig()/the Config button have a valid base configuration.
-        _register_config_action(self.mw, __name__, self.open_settings, _warn)
+        _register_config_action(self.mw, __name__, _guard(self.open_settings), _warn)
         # First-run setup needs an open collection: mw.col is None while
         # add-ons load (Anki opens the profile afterwards), so defer to
         # profile_did_open. Without that hook, run immediately (the col
         # guard inside on_first_run makes that a safe no-op).
-        if not _register_profile_open_hook(gui_hooks, self.on_first_run, _warn):
+        if not _register_profile_open_hook(gui_hooks, _guard(self.on_first_run), _warn):
             self.on_first_run()
 
     # -- Anki helpers ---------------------------------------------------------
@@ -242,18 +259,18 @@ class MistralTutorAddOn:
     # -- wiring ---------------------------------------------------------------
 
     def _connect_worker_signals(self) -> None:
-        self.worker.tokenReceived.connect(self._on_token)
-        self.worker.requestFinished.connect(self._on_request_finished)
-        self.worker.errorOccurred.connect(self._on_error)
-        self.worker.retryNotice.connect(self._on_retry_notice)
+        self.worker.tokenReceived.connect(_guard(self._on_token))
+        self.worker.requestFinished.connect(_guard(self._on_request_finished))
+        self.worker.errorOccurred.connect(_guard(self._on_error))
+        self.worker.retryNotice.connect(_guard(self._on_retry_notice))
 
     def register_hooks(self) -> None:
         """Subscribe to the reviewer hooks (R1)."""
-        gui_hooks.reviewer_did_show_question.append(self.on_show_question)
-        gui_hooks.reviewer_did_show_answer.append(self.on_show_answer)
-        gui_hooks.reviewer_will_end.append(self.on_reviewer_will_end)
+        gui_hooks.reviewer_did_show_question.append(_guard(self.on_show_question))
+        gui_hooks.reviewer_did_show_answer.append(_guard(self.on_show_answer))
+        gui_hooks.reviewer_will_end.append(_guard(self.on_reviewer_will_end))
         # Fallback for leaving review mode (R1).
-        gui_hooks.state_did_change.append(self._on_state_did_change)
+        gui_hooks.state_did_change.append(_guard(self._on_state_did_change))
 
     def setup_toolbar_and_shortcuts(self) -> None:
         """Toolbar Explain button plus Ctrl+Shift+M (toggle panel) and
@@ -261,9 +278,9 @@ class MistralTutorAddOn:
         # Shortcuts on the main window.
         try:
             self._toggle_shortcut = QShortcut(QKeySequence(self.config.toggle_shortcut), self.mw)
-            self._toggle_shortcut.activated.connect(self.toggle_panel)
+            self._toggle_shortcut.activated.connect(_guard(self.toggle_panel))
             self._explain_shortcut = QShortcut(QKeySequence(self.config.explain_shortcut), self.mw)
-            self._explain_shortcut.activated.connect(self.on_explain)
+            self._explain_shortcut.activated.connect(_guard(self.on_explain))
         except Exception as exc:
             _warn(f"could not register shortcuts: {exc}")
 
@@ -284,7 +301,7 @@ class MistralTutorAddOn:
             ):
                 try:
                     action = QAction(label, self.mw)
-                    action.triggered.connect(handler)
+                    action.triggered.connect(_guard(handler))
                     menu.addAction(action)
                 except Exception as exc:
                     _warn(f"could not add menu entry {label!r}: {exc}")
@@ -296,7 +313,7 @@ class MistralTutorAddOn:
         # Register whichever exists; if neither does, the Tools menu
         # entries, shortcuts and panel button still work.
         if not _register_toolbar_hook(
-            gui_hooks, self._on_top_toolbar_links, self._on_top_toolbar_init, _warn
+            gui_hooks, _guard(self._on_top_toolbar_links), _guard(self._on_top_toolbar_init), _warn
         ):
             _warn(
                 "no supported top-toolbar hook found; "

@@ -13,6 +13,7 @@ from mistral_tutor import (
     NOTE_TYPE_NAME,
     MistralTutorAddOn,
     _find_tools_menu,
+    _guard,
     _make_explain_link,
     _register_config_action,
     _register_profile_open_hook,
@@ -303,3 +304,24 @@ def test_on_error_updates_panel_and_logs_to_console(capsys):
     assert fake._pending_explain is None
     assert calls == ["finish", ("status", "boom")]
     assert "boom" in capsys.readouterr().err  # console log for closed panel
+
+
+# ---------------------------------------------------------------------------
+# _guard: every Anki-facing callback logs a full traceback on failure
+# ---------------------------------------------------------------------------
+
+
+def test_guard_passes_through_on_success():
+    assert _guard(lambda: 42)() == 42
+    assert _guard(lambda a, b: a + b)(1, 2) == 3
+
+
+def test_guard_logs_full_traceback_and_returns_none(capsys):
+    def boom():
+        raise ValueError("kaboom")
+
+    assert _guard(boom)() is None
+    err = capsys.readouterr().err
+    assert "Traceback" in err
+    assert "kaboom" in err
+    assert "boom" in err  # function name in the log line
