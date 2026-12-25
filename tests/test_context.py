@@ -238,3 +238,74 @@ def test_build_context_block_respects_max_source_tokens(make_config, db_path, tm
     block = builder.build_context_block(card, Side.QUESTION, question_text="keyword")
     total = sum(len(e.text.split()) for e in block.source_excerpts)
     assert total <= 50
+
+
+# ---------------------------------------------------------------------------
+# Coverage additions: note-type variants and missing source index
+# ---------------------------------------------------------------------------
+
+
+def test_builder_note_type_object_form(make_config, db_path):
+    """Note types exposed as objects (not dicts) are handled too."""
+
+    class ObjNoteType:
+        name = "My Cloze Type"
+        is_cloze = True
+
+    builder, _, _ = make_builder(make_config, db_path)
+    note = FakeNote(note_type=ObjNoteType())
+    card = FakeCard(question="Q [...]", answer="A", note=note)
+
+    block = builder.build_context_block(card, Side.QUESTION)
+    assert block.note_type == "My Cloze Type"
+    assert block.is_cloze is True
+
+
+def test_builder_tolerates_note_type_errors(make_config, db_path):
+    class BadNote(FakeNote):
+        def note_type(self):
+            raise RuntimeError("boom")
+
+    builder, _, _ = make_builder(make_config, db_path)
+    card = FakeCard(question="Q", answer="A", note=BadNote())
+
+    block = builder.build_context_block(card, Side.QUESTION)
+    assert block.note_type == ""
+    assert block.is_cloze is False
+
+
+def test_builder_without_source_index(make_config, db_path):
+    config = make_config(values={"deck_sources": {}})
+    builder = ContextBuilder(config, None, deck_name_resolver=lambda card: "D")
+    card = FakeCard(question="Q", answer="A", note=FakeNote())
+
+    block = builder.build_context_block(card, Side.QUESTION, question_text="q")
+    assert block.source_excerpts == []
+    assert block.source_files == []
+
+
+def test_builder_cloze_detected_from_note_type_name(make_config, db_path):
+    """A note type whose name says 'cloze' is flagged even when the type
+    field does not mark it as cloze."""
+    builder, _, _ = make_builder(make_config, db_path)
+    note = FakeNote(note_type={"name": "My Cloze Notes", "type": 0})
+    block = builder.build_context_block(FakeCard(question="Q", answer="A", note=note), Side.QUESTION)
+    assert block.is_cloze is True
+    assert block.note_type == "My Cloze Notes"
+
+
+def test_resolve_source_files_empty_field_name_and_entries(make_config, db_path, tmp_path):
+    folder = tmp_path / "ml"
+    folder.mkdir()
+    (folder / "a.md").write_text("alpha", encoding="utf-8")
+    builder, config, _ = make_builder(make_config, db_path, deck_sources={"ML": str(folder)})
+
+    # Empty configured field name -> no per-note lookup, folder only.
+    config.note_source_field = ""
+    note = FakeNote(fields={"Sources": "a.md"})
+    assert builder.resolve_source_files(note, "ML::Week 3") == [str(folder)]
+
+    # Empty entries in the Sources list are skipped; missing files too.
+    config.note_source_field = "Sources"
+    note = FakeNote(fields={"Sources": "a.md, , ,missing.md"})
+    assert builder.resolve_source_files(note, "ML::Week 3") == [str(folder), str(folder / "a.md")]

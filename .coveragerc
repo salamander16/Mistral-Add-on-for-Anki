@@ -1,0 +1,14 @@
+[run]
+# Third-party wheels live in mistral_tutor/vendor/ (added to sys.path at
+# add-on load); they are not our code and must not be measured.
+omit =
+    mistral_tutor/vendor/*
+    */__pycache__/*
+    */.pytest_cache/*
+    /tmp/*
+
+[report]
+show_missing = true
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:

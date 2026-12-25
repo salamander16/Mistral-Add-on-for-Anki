@@ -90,8 +90,88 @@ def test_pptx_extractor_extracts_slide_sections(tmp_path):
     slide.shapes.title.text = "Backpropagation"
     presentation.save(str(path))
 
-    sections = PptxExtractor().extract_sections(str(path))
-    assert sections == [("slide 1", "Backpropagation")]
+    extractor = PptxExtractor()
+    assert extractor.extract_sections(str(path)) == [("slide 1", "Backpropagation")]
+    assert extractor.extract_text(str(path)) == "Backpropagation"
+
+
+def test_pdf_extractor_with_fake_pypdf(monkeypatch, tmp_path):
+    """Page-loop logic (labels, empty-page skip) with a fake pypdf module."""
+    import sys
+    import types
+
+    class FakePage:
+        def __init__(self, text):
+            self._text = text
+
+        def extract_text(self):
+            return self._text
+
+    class FakeReader:
+        def __init__(self, path):
+            self.pages = [FakePage("page one text"), FakePage(""), FakePage("page three")]
+
+    monkeypatch.setitem(sys.modules, "pypdf", types.SimpleNamespace(PdfReader=FakeReader))
+    extractor = PdfExtractor()
+    path = str(tmp_path / "x.pdf")
+    # Empty pages are skipped; labels follow the original page numbers.
+    assert extractor.extract_sections(path) == [("p. 1", "page one text"), ("p. 3", "page three")]
+    assert extractor.extract_text(path) == "page one text\n\npage three"
+
+
+def test_docx_extractor_with_fake_docx(monkeypatch, tmp_path):
+    """Heading-split logic with a fake python-docx module."""
+    import sys
+    import types
+
+    class FakeStyle:
+        def __init__(self, name):
+            self.name = name
+
+    class FakeParagraph:
+        def __init__(self, text, style="Normal"):
+            self.text = text
+            self.style = FakeStyle(style)
+
+    class FakeDocument:
+        def __init__(self, path):
+            self.paragraphs = [
+                FakeParagraph("Title text", "Heading 1"),
+                FakeParagraph("body line one"),
+                FakeParagraph("body line two"),
+                FakeParagraph("Next section", "Heading 2"),
+                FakeParagraph("more body"),
+            ]
+
+    monkeypatch.setitem(sys.modules, "docx", types.SimpleNamespace(Document=FakeDocument))
+    extractor = DocxExtractor()
+    path = str(tmp_path / "x.docx")
+    assert extractor.extract_sections(path) == [
+        ("Title text", "body line one\nbody line two"),
+        ("Next section", "more body"),
+    ]
+    assert extractor.extract_text(path) == "body line one\nbody line two\n\nmore body"
+
+
+def test_split_oversized_sentence_and_empty_piece_paths():
+    from mistral_tutor.sources import _split_oversized
+
+    # Oversized multi-sentence paragraph -> split on sentence boundaries.
+    sentences = " ".join(f"Sentence number {i} has several words in it." for i in range(30))
+    pieces = _split_oversized(sentences, max_tokens=100)
+    assert len(pieces) > 1
+    assert all(estimate_tokens(p) <= 100 for p in pieces)
+
+    # A leading separator yields an empty first paragraph: skipped.
+    assert _split_oversized("\n\nalpha beta", max_tokens=1000) == ["alpha beta"]
+
+    # An over-budget paragraph is hard-split on words with content preserved.
+    # (The empty-sentence guard in _split_oversized is unreachable after
+    # paragraph.strip() removes trailing whitespace; it stays as defense.)
+    text = "word " * 149 + "word. "
+    pieces = _split_oversized(text, max_tokens=100)
+    assert all(estimate_tokens(p) <= 100 for p in pieces)
+    assert sum(estimate_tokens(p) for p in pieces) == 150
 
 
 # ---------------------------------------------------------------------------
@@ -328,3 +408,114 @@ def test_search_scores_more_specific_chunk_higher(db_path, tmp_path):
 
     excerpts = index.search("gradient vanishing", max_tokens=6000)
     assert excerpts[0].section == "strong"
+
+
+# ---------------------------------------------------------------------------
+# Coverage additions: extractor defaults, index error paths, search edges
+# ---------------------------------------------------------------------------
+
+
+def test_file_extractor_default_sections(tmp_path):
+    class MinimalExtractor(FileExtractor):
+        extensions = (".min",)
+
+        def extract_text(self, path):
+            return "hello world"
+
+    path = tmp_path / "a.min"
+    path.write_text("x", encoding="utf-8")
+    assert MinimalExtractor().extract_sections(str(path)) == [("main", "hello world")]
+
+    class EmptyExtractor(MinimalExtractor):
+        def extract_text(self, path):
+            return "   "
+
+    assert EmptyExtractor().extract_sections(str(path)) == []
+
+
+def test_docx_extractor_reports_missing_library(tmp_path):
+    import importlib.util
+
+    if importlib.util.find_spec("docx") is not None:
+        pytest.skip("python-docx installed; missing-library path not applicable")
+    path = tmp_path / "x.docx"
+    path.write_bytes(b"PK fake docx")
+    with pytest.raises(ExtractorUnavailable):
+        DocxExtractor().extract_sections(str(path))
+
+
+def test_index_skips_corrupt_files(db_path, tmp_path, monkeypatch):
+    class CorruptExtractor(FileExtractor):
+        extensions = (".corrupt",)
+
+        def extract_text(self, path):
+            return ""
+
+        def extract_sections(self, path):
+            raise ValueError("corrupt file")
+
+    monkeypatch.setitem(sources.EXTRACTOR_REGISTRY, ".corrupt", CorruptExtractor)
+    folder = tmp_path / "course"
+    folder.mkdir()
+    (folder / "bad.corrupt").write_bytes(b"garbage")
+
+    counts = make_index(db_path).index_folder(str(folder))
+    assert counts["indexed"] == 0
+    assert counts["skipped"] == 1
+
+
+def test_index_skips_when_extractor_unavailable(db_path, tmp_path, monkeypatch):
+    class UnavailableExtractor(FileExtractor):
+        extensions = (".unavail",)
+
+        def extract_text(self, path):
+            return ""
+
+        def extract_sections(self, path):
+            raise ExtractorUnavailable("library missing")
+
+    monkeypatch.setitem(sources.EXTRACTOR_REGISTRY, ".unavail", UnavailableExtractor)
+    folder = tmp_path / "course"
+    folder.mkdir()
+    (folder / "a.unavail").write_bytes(b"data")
+
+    counts = make_index(db_path).index_folder(str(folder))
+    assert counts["indexed"] == 0
+    assert counts["skipped"] == 1
+
+
+def test_search_skips_chunks_without_words(db_path, tmp_path):
+    cache = SourceCache(db_path)
+    source = tmp_path / "p.md"
+    source.write_text("seed", encoding="utf-8")
+    cache.put(
+        sha256_file(str(source)),
+        str(source),
+        [
+            CachedChunk("p.md", "s1", "!!! ??? ..."),
+            CachedChunk("p.md", "s2", "gradient descent"),
+        ],
+    )
+    excerpts = SourceIndex(cache).search("gradient")
+    assert [e.section for e in excerpts] == ["s2"]
+
+
+def test_truncate_to_budget_direct():
+    from mistral_tutor.sources import _truncate_to_budget
+
+    assert _truncate_to_budget("one two", 5) == "one two"  # within budget: unchanged
+    assert _truncate_to_budget("one two three", 2) == "one two…"
+
+
+def test_search_breaks_when_budget_exactly_reached(db_path, tmp_path):
+    cache = SourceCache(db_path)
+    source = tmp_path / "b.md"
+    source.write_text("seed", encoding="utf-8")
+    chunks = [CachedChunk("b.md", f"s{i}", "keyword " + "filler " * 49) for i in range(3)]
+    cache.put(sha256_file(str(source)), str(source), chunks)
+
+    # Each chunk is 50 words; two exactly fill the 100-word budget, so the
+    # third is never considered.
+    excerpts = SourceIndex(cache).search("keyword", max_tokens=100)
+    assert len(excerpts) == 2
+    assert sum(estimate_tokens(e.text) for e in excerpts) == 100

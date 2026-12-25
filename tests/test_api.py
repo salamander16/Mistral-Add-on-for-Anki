@@ -5,9 +5,12 @@ All keys and tokens here are fake.
 """
 
 import json
+import urllib.error
+import urllib.request
 
 import pytest
 
+from mistral_tutor import api as api_module
 from mistral_tutor.api import (
     API_URL,
     EXPLAIN_REQUEST_ANSWER,
@@ -20,6 +23,8 @@ from mistral_tutor.api import (
     build_messages,
     iter_sse_content,
     parse_sse_data,
+    redact_secret,
+    urllib_post,
 )
 from mistral_tutor.storage import ChatMessage
 
@@ -295,3 +300,112 @@ def test_api_key_not_in_error_message_on_failure(make_config):
     # shown; this test documents the requirement.
     message = worker.errorOccurred.emissions[0][0]
     assert FAKE_KEY not in message, "error signal leaked the API key"
+
+
+# ---------------------------------------------------------------------------
+# Coverage additions: stub Qt shim, transport, and remaining error paths
+# ---------------------------------------------------------------------------
+
+
+def test_stub_signal_connect_invokes_slots(make_config):
+    if api_module.QT_AVAILABLE:
+        pytest.skip("real Qt in use; stub shim not active")
+    received = []
+
+    def fake_post(url, headers, payload, timeout=60):
+        return HttpResponse(200, [sse_line("hi"), b"data: [DONE]"])
+
+    worker = make_worker(make_config, fake_post)
+    worker.tokenReceived.connect(received.append)
+    worker.start_request("CTX", [], "q")
+    assert received == ["hi"]
+    # Class-level access returns the descriptor itself (obj=None branch).
+    assert MistralWorker.tokenReceived is not None
+    # Exercise the stub QThread shim.
+    api_module.QThread.msleep(1)
+
+
+def test_parse_sse_data_non_dict_json():
+    assert parse_sse_data("[1, 2]") is None  # list has no .get
+    assert parse_sse_data('"just a string"') is None
+    assert parse_sse_data("42") is None
+
+
+def test_iter_sse_content_accepts_str_lines():
+    lines = ["data: " + json.dumps({"choices": [{"delta": {"content": "yo"}}]}), "data: [DONE]"]
+    assert list(iter_sse_content(lines)) == ["yo"]
+
+
+def test_redact_secret_empty_secret_returns_text_unchanged():
+    assert redact_secret("hello", "") == "hello"
+    assert redact_secret("hello world", "world") == "hello ***redacted***"
+
+
+def test_urllib_post_success(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        status = 200
+
+        def __iter__(self):
+            return iter([b"data: x"])
+
+    def fake_urlopen(request, timeout=0):
+        captured["data"] = request.data
+        captured["header"] = request.headers.get("Authorization")
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    response = urllib_post(API_URL, {"Authorization": "Bearer fake-key"}, {"model": "m"})
+    assert response.status == 200
+    assert list(response.iter_lines()) == [b"data: x"]
+    assert json.loads(captured["data"].decode()) == {"model": "m"}
+    assert captured["header"] == "Bearer fake-key"
+
+
+def test_urllib_post_http_error_returns_status(monkeypatch):
+    def fake_urlopen(request, timeout=0):
+        raise urllib.error.HTTPError(API_URL, 429, "rate limited", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    response = urllib_post(API_URL, {}, {})
+    assert response.status == 429
+
+
+def test_worker_cancel_during_backoff_stops_retries(make_config):
+    calls = []
+
+    def fake_post(url, headers, payload, timeout=60):
+        calls.append(1)
+        return HttpResponse(429, [])
+
+    worker = None
+
+    def fake_sleep(seconds):
+        worker.cancel()  # user pressed Stop while waiting to retry
+
+    worker = make_worker(make_config, fake_post, sleep=fake_sleep)
+    worker.start_request("CTX", [], "q")
+
+    assert len(calls) == 1  # no second attempt after cancel
+    assert worker.requestFinished.emissions == []
+    assert worker.errorOccurred.emissions == []
+
+
+def test_worker_streaming_error_is_redacted(make_config):
+    def fake_post(url, headers, payload, timeout=60):
+        def lines():
+            yield sse_line("partial")
+            raise OSError(f"boom {FAKE_KEY}")
+
+        return HttpResponse(200, lines())
+
+    worker = make_worker(make_config, fake_post)
+    worker.start_request("CTX", [], "q")
+
+    assert [args[0] for args in worker.tokenReceived.emissions] == ["partial"]
+    message = worker.errorOccurred.emissions[0][0]
+    assert "Streaming from Mistral failed" in message
+    assert FAKE_KEY not in message
+    assert "***redacted***" in message
+    assert worker.requestFinished.emissions == []

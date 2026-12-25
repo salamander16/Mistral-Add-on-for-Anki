@@ -180,3 +180,17 @@ def test_source_cache_all_chunks(db_path, tmp_path):
     all_chunks = cache.all_chunks()
     assert len(all_chunks) == 2
     assert {c.file_name for c in all_chunks} == {"a.md", "b.md"}
+
+
+def test_source_cache_is_stale_on_read_error(db_path, tmp_path, monkeypatch):
+    cache = SourceCache(db_path)
+    source = tmp_path / "f.md"
+    source.write_text("text", encoding="utf-8")
+    file_hash = sha256_file(str(source))
+    cache.put(file_hash, str(source), [CachedChunk("f.md", "main", "text")])
+
+    def raise_oserror(path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("mistral_tutor.storage.sha256_file", raise_oserror)
+    assert cache.is_stale(file_hash) is True

@@ -5,6 +5,8 @@ import json
 import os
 import stat
 
+import pytest
+
 from fakes import FakeKeyring
 from mistral_tutor.config import (
     DEFAULT_CONFIG,
@@ -213,3 +215,84 @@ def test_update_applies_new_values(make_config):
     assert config.max_history_turns == 10
     # Untouched values persist.
     assert config.temperature == 0.3
+
+
+# ---------------------------------------------------------------------------
+# Coverage additions: _LazyKeyring and remaining Config edges
+# ---------------------------------------------------------------------------
+
+
+def test_lazy_keyring_without_package():
+    import importlib.util
+
+    from mistral_tutor.config import _LazyKeyring
+
+    if importlib.util.find_spec("keyring") is not None:
+        pytest.skip("keyring importable in this environment")
+    lazy = _LazyKeyring()
+    assert lazy.get_password("svc", "user") is None
+    with pytest.raises(RuntimeError):
+        lazy.set_password("svc", "user", "pw")
+    # Second call uses the cached result (no re-import attempt).
+    assert lazy.get_password("svc", "user") is None
+
+
+def test_lazy_keyring_with_fake_module(monkeypatch):
+    import sys
+    import types
+
+    from mistral_tutor.config import _LazyKeyring
+
+    calls = []
+    fake = types.SimpleNamespace(
+        get_password=lambda s, u: "fake-keychain-key-0001",
+        set_password=lambda s, u, p: calls.append((s, u, p)),
+    )
+    monkeypatch.setitem(sys.modules, "keyring", fake)
+    lazy = _LazyKeyring()
+    assert lazy.get_password("svc", "user") == "fake-keychain-key-0001"
+    lazy.set_password("svc", "user", "pw")
+    assert calls == [("svc", "user", "pw")]
+
+
+def test_lazy_keyring_backend_raising_is_tolerated(monkeypatch):
+    import sys
+    import types
+
+    from mistral_tutor.config import _LazyKeyring
+
+    def raising_get(s, u):
+        raise RuntimeError("no backend")
+
+    monkeypatch.setitem(sys.modules, "keyring", types.SimpleNamespace(get_password=raising_get))
+    assert _LazyKeyring().get_password("svc", "user") is None
+
+
+def test_api_key_secrets_file_non_dict_json(make_config, tmp_path):
+    (tmp_path / "secrets.json").write_text('["not", "a", "dict"]', encoding="utf-8")
+    assert make_config().resolve_api_key() is None
+
+
+def test_api_key_secrets_file_alternate_key_name(make_config, tmp_path):
+    (tmp_path / "secrets.json").write_text(
+        json.dumps({"api_key": FAKE_FILE_KEY}), encoding="utf-8"
+    )
+    resolved = make_config().resolve_api_key()
+    assert resolved is not None and resolved.key == FAKE_FILE_KEY
+
+
+def test_resolve_deck_folder_skips_empty_patterns(make_config, tmp_path):
+    config = make_config(
+        values={"deck_sources": {"": "/nonexistent", "   ": "/also-nonexistent", "ML": str(tmp_path)}}
+    )
+    assert config.resolve_deck_folder("ML::Week 1") == str(tmp_path)
+    assert config.resolve_deck_folder("Other") is None
+
+
+def test_settings_dialog_placeholder_outside_anki():
+    from mistral_tutor import config as config_module
+
+    if config_module.QT_AVAILABLE:
+        pytest.skip("Qt available in this environment")
+    with pytest.raises(RuntimeError):
+        config_module.SettingsDialog()

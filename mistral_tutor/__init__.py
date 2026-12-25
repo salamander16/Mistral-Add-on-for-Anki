@@ -21,12 +21,6 @@ import os
 import sys
 from typing import Optional, Tuple
 
-# Bundled third-party wheels (keyring, pypdf, python-pptx, python-docx) are
-# vendored in vendor/ because Anki uses its own Python interpreter.
-_VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
-if os.path.isdir(_VENDOR_DIR) and _VENDOR_DIR not in sys.path:
-    sys.path.insert(0, _VENDOR_DIR)
-
 from .api import (  # noqa: E402
     EXPLAIN_REQUEST_ANSWER,
     EXPLAIN_REQUEST_QUESTION,
@@ -54,6 +48,16 @@ except ImportError:  # pragma: no cover - outside Anki
     mw = None
     QAction = QKeySequence = QShortcut = None
     ANKI_AVAILABLE = False
+
+# Bundled third-party wheels (keyring, pypdf, python-pptx, python-docx) are
+# vendored in vendor/ because Anki uses its own Python interpreter. They go
+# on sys.path ONLY inside Anki: outside Anki (tests, scripts) the system
+# Python environment is used, so wheels built for Anki's Python version
+# cannot break local tooling (e.g. cp313 wheels under a cp314 interpreter).
+if ANKI_AVAILABLE:
+    _VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+    if os.path.isdir(_VENDOR_DIR) and _VENDOR_DIR not in sys.path:
+        sys.path.insert(0, _VENDOR_DIR)
 
 NOTE_TYPE_NAME = "Mistral Tutor Basic"
 NOTE_TYPE_FIELDS = ("Front", "Back", "Sources")
