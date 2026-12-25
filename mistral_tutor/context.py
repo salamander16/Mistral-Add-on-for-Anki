@@ -1,0 +1,248 @@
+"""Context builder: assembles the CONTEXT block sent with every API call
+(design doc section 2.2 / R5, section 7).
+
+Key rules implemented here, straight from the spec:
+
+- Cloze safety (section 9.4): uses Anki's *rendered* ``card.question()`` /
+  ``card.answer()``, never raw note fields, so a hidden cloze deletion
+  appears as ``[...]`` and the answer is never leaked before it is revealed.
+- Back only after reveal (R2/R5): ``card_back`` is only filled when
+  ``side == Side.ANSWER``.
+- HTML is stripped with ``anki.utils.stripHTMLMedia`` when running inside
+  Anki, with a stdlib fallback so this module stays importable and testable
+  outside Anki.
+
+The builder is duck-typed against the Anki ``Card``/``Note`` API so tests
+can use fakes; the only Anki import is the guarded ``stripHTMLMedia``.
+"""
+
+from __future__ import annotations
+
+import html
+import os
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Callable, List, Optional, Sequence
+
+from .sources import SourceExcerpt, SourceIndex
+
+try:  # Anki runtime only; absent when testing outside Anki.
+    from anki.utils import stripHTMLMedia as _anki_strip_html_media
+except ImportError:  # pragma: no cover - exercised only inside Anki
+    _anki_strip_html_media = None
+
+
+class Side(str, Enum):
+    """Which side of the card the reviewer is looking at."""
+
+    QUESTION = "question"
+    ANSWER = "answer"
+
+
+# ---------------------------------------------------------------------------
+# HTML stripping
+# ---------------------------------------------------------------------------
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_BLOCK_RE = re.compile(r"<(br|/p|/div|/li|/tr|/h[1-6])\b[^>]*>", re.IGNORECASE)
+_SCRIPT_RE = re.compile(r"<(script|style)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
+_MEDIA_RE = re.compile(r"<(img|svg|video|audio|object|embed)\b[^>]*>", re.IGNORECASE)
+
+
+def strip_html(html_text: str) -> str:
+    """Strip Anki's HTML from a rendered card side.
+
+    Uses ``anki.utils.stripHTMLMedia`` inside Anki (handles sound/image
+    placeholders the way Anki itself does); falls back to a stdlib
+    regex-based stripper outside Anki.
+    """
+    if not html_text:
+        return ""
+    if _anki_strip_html_media is not None:
+        return _anki_strip_html_media(html_text).strip()
+    text = _SCRIPT_RE.sub(" ", html_text)
+    text = _MEDIA_RE.sub(" ", text)
+    text = _BLOCK_RE.sub("\n", text)
+    text = _TAG_RE.sub("", text)
+    text = html.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
+
+
+# ---------------------------------------------------------------------------
+# ContextBlock: the CONTEXT payload (data carrier, re-sent with every call)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ContextBlock:
+    side: Side
+    card_front: str
+    card_back: Optional[str]  # only filled after the answer is revealed
+    deck_path: str
+    tags: List[str] = field(default_factory=list)
+    note_type: str = ""
+    is_cloze: bool = False
+    source_files: List[str] = field(default_factory=list)
+    source_excerpts: List[SourceExcerpt] = field(default_factory=list)
+
+    def render(self) -> str:
+        """Render the CONTEXT block as text (appended as a second system
+        message after the static system prompt, design doc section 7)."""
+        lines: List[str] = []
+        lines.append(f"DECK: {self.deck_path or 'unknown'}")
+        lines.append(f"TAGS: {', '.join(self.tags) if self.tags else 'none'}")
+        note_type = self.note_type or "unknown"
+        if self.is_cloze:
+            note_type += " (cloze deletion; hidden text is the answer being tested)"
+        lines.append(f"NOTE TYPE: {note_type}")
+        lines.append(f"SIDE: {self.side.value}")
+        lines.append("")
+        lines.append("CARD FRONT:")
+        lines.append(self.card_front)
+        if self.side is Side.ANSWER and self.card_back:
+            lines.append("")
+            lines.append("CARD BACK:")
+            lines.append(self.card_back)
+        lines.append("")
+        lines.append("SOURCE FILES:")
+        if self.source_files:
+            for name in self.source_files:
+                lines.append(f"- {name}")
+        else:
+            lines.append("none")
+        lines.append("")
+        lines.append("SOURCE EXCERPTS:")
+        if self.source_excerpts:
+            for excerpt in self.source_excerpts:
+                lines.append(f"[{excerpt.file_name}, {excerpt.section}]")
+                lines.append(excerpt.text)
+                lines.append("")
+        else:
+            lines.append("none")
+        return "\n".join(lines).strip()
+
+
+# ---------------------------------------------------------------------------
+# ContextBuilder
+# ---------------------------------------------------------------------------
+
+
+def _note_type_info(note) -> tuple[str, bool]:
+    """Return (note type name, is_cloze) for an Anki Note (duck-typed)."""
+    note_type = None
+    try:
+        note_type = note.note_type()
+    except Exception:
+        note_type = None
+    if note_type is None:
+        return "", False
+    name = ""
+    is_cloze = False
+    if isinstance(note_type, dict):
+        name = str(note_type.get("name", ""))
+        # Anki model 'type': 0 = standard, 1 = cloze.
+        is_cloze = note_type.get("type") == 1
+    else:
+        name = str(getattr(note_type, "name", "") or "")
+        is_cloze = bool(getattr(note_type, "is_cloze", False))
+    if not is_cloze and "cloze" in name.lower():
+        is_cloze = True
+    return name, is_cloze
+
+
+def _note_field(note, field_name: str) -> str:
+    """Read a note field by name (Anki Note supports note[name]); empty
+    string when the field does not exist."""
+    if not field_name:
+        return ""
+    try:
+        value = note[field_name]
+    except Exception:
+        return ""
+    return str(value) if value is not None else ""
+
+
+class ContextBuilder:
+    """Builds the ContextBlock for every API call (R5)."""
+
+    def __init__(
+        self,
+        config,
+        source_index: Optional[SourceIndex],
+        deck_name_resolver: Optional[Callable[[object], str]] = None,
+    ):
+        self.config = config
+        self.source_index = source_index
+        # In Anki: lambda card: mw.col.decks.name(card.did)
+        self._deck_name_resolver = deck_name_resolver or (lambda card: "")
+
+    # -- source file resolution (R4) ----------------------------------------
+
+    def resolve_source_files(self, note, deck_path: str) -> List[str]:
+        """Deck folder (always on) plus per-note ``Sources`` field entries
+        (optional narrowing), resolved against the deck folder.
+
+        Returns a list of paths: the deck folder first (a directory, meaning
+        everything in it is searchable), then each existing per-note file.
+        """
+        resolved: List[str] = []
+        folder = self.config.resolve_deck_folder(deck_path)
+        if folder:
+            resolved.append(folder)
+        raw = _note_field(note, self.config.note_source_field)
+        if raw.strip() and folder:
+            for name in raw.split(","):
+                name = name.strip()
+                if not name:
+                    continue
+                path = os.path.normpath(os.path.join(os.path.expanduser(folder), name))
+                if os.path.isfile(path):
+                    resolved.append(path)
+        return resolved
+
+    # -- context block assembly ----------------------------------------------
+
+    def build_context_block(
+        self,
+        card,
+        side: Side,
+        question_text: str = "",
+    ) -> ContextBlock:
+        """Collect front/back, deck path, tags, note type, source files and
+        excerpts for ``card``. ``question_text`` is the current user message
+        (or the fixed Explain request) used for source retrieval."""
+        # Rendered sides, never raw note fields (cloze safety, section 9.4).
+        card_front = strip_html(card.question())
+        card_back = strip_html(card.answer()) if side is Side.ANSWER else None
+
+        note = card.note()
+        tags = list(getattr(note, "tags", []) or [])
+        note_type_name, is_cloze = _note_type_info(note)
+        deck_path = self._deck_name_resolver(card) or ""
+
+        source_paths = self.resolve_source_files(note, deck_path)
+        source_files = [os.path.basename(p) if os.path.isfile(p) else p for p in source_paths]
+
+        excerpts: List[SourceExcerpt] = []
+        if self.source_index is not None and source_paths:
+            self.source_index.index_paths(source_paths)
+            retrieval_query = question_text or card_front
+            excerpts = self.source_index.search(
+                retrieval_query,
+                files=[os.path.basename(p) for p in source_paths if os.path.isfile(p)],
+                max_tokens=getattr(self.config, "max_source_tokens", 6000),
+            )
+
+        return ContextBlock(
+            side=side,
+            card_front=card_front,
+            card_back=card_back,
+            deck_path=deck_path,
+            tags=tags,
+            note_type=note_type_name,
+            is_cloze=is_cloze,
+            source_files=source_files,
+            source_excerpts=excerpts,
+        )

@@ -1,0 +1,361 @@
+"""Mistral Tutor — Anki add-on entry point (design doc section 2 / section 6).
+
+Wires together the components from the class diagram:
+
+- registers the reviewer hooks (R1),
+- sets up the toolbar Explain button and the Ctrl+Shift+M / Ctrl+Shift+E
+  shortcuts (R1, R3),
+- owns the SidePanel, ContextBuilder, MistralWorker, SourceIndex and the
+  three storage classes,
+- implements the Explain flow: storage check first, fixed API request only
+  on a miss; Regenerate forces one fresh request (R3),
+- creates the "Mistral Tutor Basic" template note type on first run (R4).
+
+The whole module is import-safe outside Anki (all aqt imports are guarded)
+so the package can be smoke-tested and scanned without an Anki runtime.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import Optional, Tuple
+
+# Bundled third-party wheels (keyring, pypdf, python-pptx, python-docx) are
+# vendored in vendor/ because Anki uses its own Python interpreter.
+_VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if os.path.isdir(_VENDOR_DIR) and _VENDOR_DIR not in sys.path:
+    sys.path.insert(0, _VENDOR_DIR)
+
+from .api import (  # noqa: E402
+    EXPLAIN_REQUEST_ANSWER,
+    EXPLAIN_REQUEST_QUESTION,
+    MistralWorker,
+    RequestMode,
+)
+from .config import Config, SettingsDialog  # noqa: E402
+from .context import ContextBuilder, Side  # noqa: E402
+from .panel import SidePanel  # noqa: E402
+from .sources import SourceIndex  # noqa: E402
+from .storage import (  # noqa: E402
+    ChatHistoryStorage,
+    ChatMessage,
+    ExplainStorage,
+    SourceCache,
+)
+
+try:
+    from aqt import gui_hooks, mw  # type: ignore
+    from aqt.qt import QAction, QKeySequence, QShortcut  # type: ignore
+
+    ANKI_AVAILABLE = True
+except ImportError:  # pragma: no cover - outside Anki
+    gui_hooks = None
+    mw = None
+    QAction = QKeySequence = QShortcut = None
+    ANKI_AVAILABLE = False
+
+NOTE_TYPE_NAME = "Mistral Tutor Basic"
+NOTE_TYPE_FIELDS = ("Front", "Back", "Sources")
+DB_FILENAME = "mistral_tutor.db"
+
+
+class MistralTutorAddOn:
+    """The controller that wires everything together when the add-on loads.
+    It is the only class that knows all the others (class diagram 3.1)."""
+
+    def __init__(self, mw):
+        self.mw = mw
+        self._addon_folder = os.path.dirname(os.path.abspath(__file__))
+        try:
+            self._addon_folder = mw.addonManager.addonFolder(__name__)
+        except Exception:
+            pass
+        self._db_path = os.path.join(self._addon_folder, DB_FILENAME)
+
+        # Config (section 5). The API key is never part of this config.
+        try:
+            config_values = mw.addonManager.getConfig(__name__)
+        except Exception:
+            config_values = None
+        self.config = Config(values=config_values)
+
+        # Storage (one shared SQLite database in the add-on folder).
+        self.history_storage = ChatHistoryStorage(self._db_path)
+        self.explain_storage = ExplainStorage(self._db_path)
+        self.source_cache = SourceCache(self._db_path)
+
+        # Core logic.
+        self.source_index = SourceIndex(self.source_cache)
+        self.context_builder = ContextBuilder(
+            self.config,
+            self.source_index,
+            deck_name_resolver=self._deck_name,
+        )
+        self.worker = MistralWorker(self.config)
+
+        # UI.
+        self.panel = SidePanel(
+            mw,
+            history_storage=self.history_storage,
+            explain_storage=self.explain_storage,
+            on_user_message=self.on_user_message,
+            on_regenerate=self.on_regenerate,
+            on_stop=self.on_stop,
+        )
+
+        # Reviewer state.
+        self.side: Side = Side.QUESTION
+        self._pending_explain: Optional[Tuple[int, Side]] = None
+
+        self._connect_worker_signals()
+        self.register_hooks()
+        self.setup_toolbar_and_shortcuts()
+        self.on_first_run()
+
+    # -- Anki helpers ---------------------------------------------------------
+
+    def _deck_name(self, card) -> str:
+        try:
+            return self.mw.col.decks.name(card.did)
+        except Exception:
+            return ""
+
+    def _current_card(self):
+        reviewer = getattr(self.mw, "reviewer", None)
+        return getattr(reviewer, "card", None) if reviewer is not None else None
+
+    # -- wiring ---------------------------------------------------------------
+
+    def _connect_worker_signals(self) -> None:
+        self.worker.tokenReceived.connect(self._on_token)
+        self.worker.requestFinished.connect(self._on_request_finished)
+        self.worker.errorOccurred.connect(self._on_error)
+        self.worker.retryNotice.connect(self._on_retry_notice)
+
+    def register_hooks(self) -> None:
+        """Subscribe to the reviewer hooks (R1)."""
+        gui_hooks.reviewer_did_show_question.append(self.on_show_question)
+        gui_hooks.reviewer_did_show_answer.append(self.on_show_answer)
+        gui_hooks.reviewer_will_end.append(self.on_reviewer_will_end)
+        # Fallback for leaving review mode (R1).
+        gui_hooks.state_did_change.append(self._on_state_did_change)
+
+    def setup_toolbar_and_shortcuts(self) -> None:
+        """Toolbar Explain button plus Ctrl+Shift+M (toggle panel) and
+        Ctrl+Shift+E (Explain), both configurable (R1, R3)."""
+        # Shortcuts on the main window.
+        try:
+            self._toggle_shortcut = QShortcut(QKeySequence(self.config.toggle_shortcut), self.mw)
+            self._toggle_shortcut.activated.connect(self.toggle_panel)
+            self._explain_shortcut = QShortcut(QKeySequence(self.config.explain_shortcut), self.mw)
+            self._explain_shortcut.activated.connect(self.on_explain)
+        except Exception:
+            pass
+
+        # Tools menu entries (always available, version-independent).
+        try:
+            for label, handler in (
+                ("Mistral Tutor: Toggle panel", self.toggle_panel),
+                ("Mistral Tutor: Explain card", self.on_explain),
+                ("Mistral Tutor: Settings", self.open_settings),
+            ):
+                action = QAction(label, self.mw)
+                action.triggered.connect(handler)
+                self.mw.menuTools.addAction(action)
+        except Exception:
+            pass
+
+        # Top toolbar button (Anki 24.11+ hook). The exact add_button
+        # signature has varied between Anki versions, so this is defensive:
+        # if it fails, the menu entries and shortcuts still work.
+        try:
+            gui_hooks.top_toolbar_did_init_append(self._on_top_toolbar_init)
+        except Exception:
+            pass
+
+    def _on_top_toolbar_init(self, toolbar) -> None:
+        try:
+            toolbar.add_button(
+                icon=None,
+                label="Explain",
+                tip="Explain this card with Mistral Tutor (Ctrl+Shift+E)",
+                cmd=lambda tb=toolbar: self.on_explain(),
+                id="mistral_tutor_explain",
+            )
+        except Exception:
+            try:
+                toolbar.add_button(None, "Explain", "Explain this card", self.on_explain, "mistral_tutor_explain")
+            except Exception:
+                pass
+
+    # -- reviewer hooks (flow A, R1) -------------------------------------------
+
+    def on_show_question(self, card) -> None:
+        self.side = Side.QUESTION
+        self.panel.load_conversation(card.id, Side.QUESTION.value)
+
+    def on_show_answer(self, card) -> None:
+        self.side = Side.ANSWER
+        self.panel.load_conversation(card.id, Side.ANSWER.value)
+
+    def on_reviewer_will_end(self) -> None:
+        self.panel.set_idle()
+
+    def _on_state_did_change(self, new_state, old_state) -> None:
+        state_name = getattr(new_state, "state", None) or getattr(new_state, "name", "")
+        if state_name != "review":
+            self.panel.set_idle()
+
+    # -- panel / toolbar actions ------------------------------------------------
+
+    def toggle_panel(self) -> None:
+        self.panel.toggle()
+
+    def on_stop(self) -> None:
+        self.worker.cancel()
+
+    def open_settings(self) -> None:
+        dialog = SettingsDialog(
+            self.mw,
+            self.config,
+            on_save=lambda values: self.mw.addonManager.writeConfig(__name__, values),
+        )
+        dialog.exec()
+
+    # -- chat flow (flow B, R2) --------------------------------------------------
+
+    def on_user_message(self, text: str) -> None:
+        card = self._current_card()
+        if card is None:
+            self.panel.set_status("No card under review.")
+            return
+        # Load history BEFORE appending the new message so it is not
+        # replayed twice; the new message goes in as the final user turn.
+        history = self.history_storage.load(card.id, self.config.max_history_turns)
+        self.history_storage.append(card.id, ChatMessage(role="user", content=text))
+        self.panel.set_status("Indexing sources and contacting Mistral…")
+        # First-use source indexing happens here (cached afterwards); the
+        # API call itself runs on the worker thread so Anki never freezes.
+        block = self.context_builder.build_context_block(card, self.side, question_text=text)
+        self.worker.start_request(
+            context_block_text=block.render(),
+            history=history,
+            user_message=text,
+            mode=RequestMode.CHAT,
+        )
+
+    # -- Explain flow (flow C, R3) ------------------------------------------------
+
+    def on_explain(self) -> None:
+        """Explain button: storage check first, fixed request only on a miss.
+        Opens the panel if it is closed. No API call on a storage hit."""
+        card = self._current_card()
+        if card is None:
+            self.panel.set_status("No card under review.")
+            return
+        if not self.panel.isVisible():
+            self.panel.toggle()
+        side = self.side
+        stored = self.explain_storage.get(card.id, side.value)
+        if stored is not None:
+            # Served locally; no API call at all (R3).
+            self.panel.show_explanation(side.value, stored.text)
+            return
+        self._start_explain_request(card, side)
+
+    def on_regenerate(self) -> None:
+        """Regenerate control next to a stored explanation: force one fresh
+        API request; the stored copy for this card and side is overwritten."""
+        card = self._current_card()
+        if card is None:
+            self.panel.set_status("No card under review.")
+            return
+        if not self.panel.isVisible():
+            self.panel.toggle()
+        self._start_explain_request(card, self.side)
+
+    def _start_explain_request(self, card, side: Side) -> None:
+        request_text = (
+            EXPLAIN_REQUEST_QUESTION if side is Side.QUESTION else EXPLAIN_REQUEST_ANSWER
+        )
+        self._pending_explain = (card.id, side)
+        self.panel.set_status("Generating explanation…")
+        block = self.context_builder.build_context_block(card, side, question_text=request_text)
+        self.panel.begin_explanation_stream(side.value)
+        self.worker.start_request(
+            context_block_text=block.render(),
+            history=[],
+            user_message=request_text,
+            mode=RequestMode.EXPLAIN,
+        )
+
+    # -- worker signal handlers ----------------------------------------------------
+
+    def _on_token(self, chunk: str) -> None:
+        if self.worker.last_mode is RequestMode.EXPLAIN:
+            self.panel.append_explanation_token(chunk)
+        else:
+            self.panel.append_token(chunk)
+
+    def _on_request_finished(self, full_text: str) -> None:
+        mode = self.worker.last_mode
+        if mode is RequestMode.EXPLAIN:
+            pending = self._pending_explain
+            self._pending_explain = None
+            if pending is not None and full_text.strip():
+                card_id, side = pending
+                # Generated once, then stored; later presses are served
+                # locally. Regenerate overwrites via put().
+                self.explain_storage.put(card_id, side.value, full_text)
+                self.panel.show_explanation(side.value, full_text)
+            else:
+                self.panel.finish_streaming()
+            return
+        # CHAT: persist the assistant reply next to the stored user message.
+        card = self._current_card()
+        if card is not None and full_text.strip():
+            self.history_storage.append(card.id, ChatMessage(role="assistant", content=full_text))
+        self.panel.finish_streaming()
+
+    def _on_error(self, message: str) -> None:
+        self._pending_explain = None
+        self.panel.finish_streaming()
+        self.panel.set_status(message)
+
+    def _on_retry_notice(self, attempt: int) -> None:
+        self.panel.set_status(
+            f"Mistral rate limit hit; retrying (attempt {attempt})…"
+        )
+
+    # -- first run (flow D, R4 / section 9.2) ----------------------------------------
+
+    def on_first_run(self) -> None:
+        """Create the dedicated "Mistral Tutor Basic" template note type
+        (Front, Back, Sources) on first run. No existing note type is
+        modified."""
+        try:
+            models = self.mw.col.models
+            if models.by_name(NOTE_TYPE_NAME) is not None:
+                return
+            note_type = models.new(NOTE_TYPE_NAME)
+            for field_name in NOTE_TYPE_FIELDS:
+                new_field = getattr(models, "new_field", None) or getattr(models, "newField")
+                models.add_field(note_type, new_field(field_name))
+            new_template = getattr(models, "new_template", None) or getattr(models, "newTemplate")
+            template = new_template("Card 1")
+            template["qfmt"] = "{{Front}}"
+            template["afmt"] = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"
+            models.add_template(note_type, template)
+            add = getattr(models, "add_dict", None) or getattr(models, "add")
+            add(note_type)
+        except Exception as exc:
+            # Never break Anki startup because of first-run setup.
+            print(f"Mistral Tutor: could not create note type: {exc}")
+
+
+_addon: Optional[MistralTutorAddOn] = None
+
+
+if ANKI_AVAILABLE:
+    _addon = MistralTutorAddOn(mw)
