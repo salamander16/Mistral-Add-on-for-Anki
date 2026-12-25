@@ -60,12 +60,48 @@ NOTE_TYPE_FIELDS = ("Front", "Back", "Sources")
 DB_FILENAME = "mistral_tutor.db"
 
 
+def _warn(message: str) -> None:
+    """Visible warning on the console (start Anki from a terminal to see
+    it). Failures must never be silent — silent excepts made the Tools menu
+    bug undiagnosable."""
+    print(f"Mistral Tutor: {message}", file=sys.stderr)
+
+
+def _find_tools_menu(mw):
+    """Locate Anki's Tools menu across versions and return it, or None.
+
+    Current Anki exposes it as ``mw.form.menuTools`` (official add-on docs);
+    some versions expose ``mw.menuTools`` directly. As a last resort the
+    menu bar is searched for a menu whose title contains "tools"."""
+    for candidate in (
+        getattr(getattr(mw, "form", None), "menuTools", None),
+        getattr(mw, "menuTools", None),
+    ):
+        if candidate is not None and hasattr(candidate, "addAction"):
+            return candidate
+    try:
+        for action in mw.menuBar().actions():
+            menu = action.menu()
+            if (
+                menu is not None
+                and hasattr(menu, "addAction")
+                and "tools" in (action.text() or "").lower()
+            ):
+                return menu
+    except Exception:
+        pass
+    return None
+
+
 class MistralTutorAddOn:
     """The controller that wires everything together when the add-on loads.
     It is the only class that knows all the others (class diagram 3.1)."""
 
     def __init__(self, mw):
         self.mw = mw
+        # Diagnostic: visible when Anki is started from a terminal; tells us
+        # which Python the add-on actually runs on (matters for vendor/ wheels).
+        _warn(f"add-on loaded on Python {sys.version.split()[0]}")
         self._addon_folder = os.path.dirname(os.path.abspath(__file__))
         try:
             self._addon_folder = mw.addonManager.addonFolder(__name__)
@@ -102,6 +138,7 @@ class MistralTutorAddOn:
             on_user_message=self.on_user_message,
             on_regenerate=self.on_regenerate,
             on_stop=self.on_stop,
+            on_settings=self.open_settings,
         )
 
         # Reviewer state.
@@ -150,29 +187,38 @@ class MistralTutorAddOn:
             self._toggle_shortcut.activated.connect(self.toggle_panel)
             self._explain_shortcut = QShortcut(QKeySequence(self.config.explain_shortcut), self.mw)
             self._explain_shortcut.activated.connect(self.on_explain)
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn(f"could not register shortcuts: {exc}")
 
-        # Tools menu entries (always available, version-independent).
-        try:
+        # Tools menu entries. The menu lives at mw.form.menuTools on current
+        # Anki; other versions expose it differently, so search the
+        # candidates and warn loudly when none is found.
+        menu = _find_tools_menu(self.mw)
+        if menu is None:
+            _warn(
+                "could not find the Tools menu; menu entries unavailable. "
+                "Use the Settings button in the panel header, or the shortcuts."
+            )
+        else:
             for label, handler in (
                 ("Mistral Tutor: Toggle panel", self.toggle_panel),
                 ("Mistral Tutor: Explain card", self.on_explain),
                 ("Mistral Tutor: Settings", self.open_settings),
             ):
-                action = QAction(label, self.mw)
-                action.triggered.connect(handler)
-                self.mw.menuTools.addAction(action)
-        except Exception:
-            pass
+                try:
+                    action = QAction(label, self.mw)
+                    action.triggered.connect(handler)
+                    menu.addAction(action)
+                except Exception as exc:
+                    _warn(f"could not add menu entry {label!r}: {exc}")
 
         # Top toolbar button (Anki 24.11+ hook). The exact add_button
         # signature has varied between Anki versions, so this is defensive:
-        # if it fails, the menu entries and shortcuts still work.
+        # if it fails, the menu entries, panel button and shortcuts still work.
         try:
             gui_hooks.top_toolbar_did_init_append(self._on_top_toolbar_init)
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn(f"could not register toolbar hook: {exc}")
 
     def _on_top_toolbar_init(self, toolbar) -> None:
         try:
@@ -183,11 +229,13 @@ class MistralTutorAddOn:
                 cmd=lambda tb=toolbar: self.on_explain(),
                 id="mistral_tutor_explain",
             )
+            return
         except Exception:
-            try:
-                toolbar.add_button(None, "Explain", "Explain this card", self.on_explain, "mistral_tutor_explain")
-            except Exception:
-                pass
+            pass
+        try:
+            toolbar.add_button(None, "Explain", "Explain this card", self.on_explain, "mistral_tutor_explain")
+        except Exception as exc:
+            _warn(f"could not add toolbar button: {exc}; use Ctrl+Shift+E or the Tools menu")
 
     # -- reviewer hooks (flow A, R1) -------------------------------------------
 

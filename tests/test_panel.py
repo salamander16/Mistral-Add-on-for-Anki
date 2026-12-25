@@ -25,6 +25,7 @@ def test_parse_pycmd_actions():
     assert parse_pycmd("clear") == ("clear", "")
     assert parse_pycmd("regenerate") == ("regenerate", "")
     assert parse_pycmd("stop") == ("stop", "")
+    assert parse_pycmd("settings") == ("settings", "")
 
 
 def test_parse_pycmd_unknown_and_empty():

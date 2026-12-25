@@ -116,6 +116,10 @@ function onStopClicked() {
   setStatus("Stopped.");
 }
 
+function onSettingsClicked() {
+  pycmdSafe("settings");
+}
+
 function onClearClicked() {
   // Clears the chat only; stored explanations are kept (R3).
   pycmdSafe("clear");

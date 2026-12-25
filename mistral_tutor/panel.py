@@ -32,12 +32,12 @@ def parse_pycmd(command: str) -> Tuple[str, str]:
     """Parse a pycmd bridge command into (action, argument).
 
     Supported actions: "send" (arg = user text), "clear", "regenerate",
-    "stop". Unknown commands yield ("unknown", original command).
+    "stop", "settings". Unknown commands yield ("unknown", original command).
     """
     command = (command or "").strip()
     if command.startswith("send:"):
         return "send", command[len("send:"):]
-    if command in ("clear", "regenerate", "stop"):
+    if command in ("clear", "regenerate", "stop", "settings"):
         return command, ""
     return "unknown", command
 
@@ -64,6 +64,7 @@ if QT_AVAILABLE:
             on_user_message: Callable[[str], None],
             on_regenerate: Callable[[], None],
             on_stop: Callable[[], None],
+            on_settings: Optional[Callable[[], None]] = None,
         ):
             super().__init__("Mistral Tutor", mw)
             self.mw = mw
@@ -72,6 +73,7 @@ if QT_AVAILABLE:
             self._on_user_message = on_user_message
             self._on_regenerate = on_regenerate
             self._on_stop = on_stop
+            self._on_settings = on_settings
             self.current_card_id: Optional[int] = None
             self.current_side: str = "question"
 
@@ -178,6 +180,11 @@ if QT_AVAILABLE:
                 self._on_regenerate()
             elif action == "stop":
                 self._on_stop()
+            elif action == "settings":
+                # Settings button in the panel header: reaches the settings
+                # dialog even when Anki's menu API differs between versions.
+                if self._on_settings is not None:
+                    self._on_settings()
 
         # -- helpers -----------------------------------------------------------
 
