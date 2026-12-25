@@ -134,6 +134,19 @@ def _register_toolbar_hook(hooks, on_links, on_init, warn) -> bool:
     return False
 
 
+def _register_config_action(mw, module: str, fn, warn) -> bool:
+    """Register ``fn`` as the add-ons list "Config" button action (Anki's
+    setConfigAction API, verified on 26.11). Without this, the Config
+    button errors for add-ons that have no config action. Returns True on
+    success."""
+    try:
+        mw.addonManager.setConfigAction(module, fn)
+        return True
+    except Exception as exc:
+        warn(f"could not register config action: {exc}")
+        return False
+
+
 class MistralTutorAddOn:
     """The controller that wires everything together when the add-on loads.
     It is the only class that knows all the others (class diagram 3.1)."""
@@ -189,6 +202,10 @@ class MistralTutorAddOn:
         self._connect_worker_signals()
         self.register_hooks()
         self.setup_toolbar_and_shortcuts()
+        # Add-ons list "Config" button -> our settings dialog (Anki's
+        # setConfigAction API). Also ship config.json with the defaults so
+        # getConfig()/the Config button have a valid base configuration.
+        _register_config_action(self.mw, __name__, self.open_settings, _warn)
         self.on_first_run()
 
     # -- Anki helpers ---------------------------------------------------------
@@ -318,13 +335,17 @@ class MistralTutorAddOn:
     def on_stop(self) -> None:
         self.worker.cancel()
 
-    def open_settings(self) -> None:
-        dialog = SettingsDialog(
-            self.mw,
-            self.config,
-            on_save=lambda values: self.mw.addonManager.writeConfig(__name__, values),
-        )
-        dialog.exec()
+    def open_settings(self) -> bool:
+        """Open the settings dialog. Returns True when settings were saved.
+        Also registered as the add-ons list Config button action."""
+        def _save(values) -> None:
+            try:
+                self.mw.addonManager.writeConfig(__name__, values)
+            except Exception as exc:
+                _warn(f"could not save config: {exc}")
+
+        dialog = SettingsDialog(self.mw, self.config, on_save=_save)
+        return bool(dialog.exec())
 
     # -- chat flow (flow B, R2) --------------------------------------------------
 

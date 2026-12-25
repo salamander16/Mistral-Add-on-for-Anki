@@ -6,7 +6,12 @@ menu-bar title search, and return None (with a visible warning at the call
 site) rather than failing silently.
 """
 
-from mistral_tutor import _find_tools_menu, _make_explain_link, _register_toolbar_hook
+from mistral_tutor import (
+    _find_tools_menu,
+    _make_explain_link,
+    _register_config_action,
+    _register_toolbar_hook,
+)
 
 
 class FakeMenu:
@@ -150,3 +155,39 @@ def test_make_explain_link_uses_create_link():
     assert func is on_explain
     assert link_id == "mistral_tutor_explain"
     assert "Ctrl+Shift+E" in tip
+
+
+# ---------------------------------------------------------------------------
+# Config button action (add-ons list "Config" -> our settings dialog)
+# ---------------------------------------------------------------------------
+
+
+class FakeAddonManager:
+    def __init__(self, fail=False):
+        self.registered = []
+        self.fail = fail
+
+    def setConfigAction(self, module, fn):
+        if self.fail:
+            raise RuntimeError("no such API")
+        self.registered.append((module, fn))
+
+
+class FakeMwWithAddons:
+    def __init__(self, fail=False):
+        self.addonManager = FakeAddonManager(fail)
+
+
+def test_register_config_action_success():
+    mw = FakeMwWithAddons()
+    warnings = []
+    assert _register_config_action(mw, "mistral_tutor", "fn", warnings.append) is True
+    assert mw.addonManager.registered == [("mistral_tutor", "fn")]
+    assert warnings == []
+
+
+def test_register_config_action_failure_warns():
+    mw = FakeMwWithAddons(fail=True)
+    warnings = []
+    assert _register_config_action(mw, "mistral_tutor", "fn", warnings.append) is False
+    assert any("config action" in w for w in warnings)

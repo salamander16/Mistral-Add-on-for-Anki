@@ -296,3 +296,13 @@ def test_settings_dialog_placeholder_outside_anki():
         pytest.skip("Qt available in this environment")
     with pytest.raises(RuntimeError):
         config_module.SettingsDialog()
+
+
+def test_shipped_config_json_matches_defaults():
+    """config.json (Anki's standard add-on config file, read by
+    addonConfigDefaults/getConfig) must stay in sync with DEFAULT_CONFIG."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, "mistral_tutor", "config.json")
+    with open(path, encoding="utf-8") as handle:
+        shipped = json.load(handle)
+    assert shipped == DEFAULT_CONFIG
