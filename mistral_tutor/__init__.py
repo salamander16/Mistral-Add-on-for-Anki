@@ -526,4 +526,10 @@ _addon: Optional[MistralTutorAddOn] = None
 
 
 if ANKI_AVAILABLE:
-    _addon = MistralTutorAddOn(mw)
+    try:
+        _addon = MistralTutorAddOn(mw)
+    except Exception:
+        # Never fail silently at load: Anki shows a dialog, and we also
+        # print the full traceback so it can be copied from the terminal.
+        _warn("add-on failed to load:\n" + traceback.format_exc())
+        _addon = None
