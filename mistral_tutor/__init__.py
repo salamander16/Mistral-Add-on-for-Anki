@@ -465,6 +465,10 @@ class MistralTutorAddOn:
         self._pending_explain = None
         self.panel.finish_streaming()
         self.panel.set_status(message)
+        # Also log to the console: the panel may be closed, and silent
+        # failures are hard to debug. Messages are already redacted of the
+        # API key by the worker.
+        _warn(message)
 
     def _on_retry_notice(self, attempt: int) -> None:
         self.panel.set_status(

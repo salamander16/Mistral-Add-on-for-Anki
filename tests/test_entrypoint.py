@@ -288,3 +288,18 @@ def test_on_first_run_swallows_errors(capsys):
 
     MistralTutorAddOn.on_first_run(fake_addon_with_models(BadModels()))  # must not raise
     assert "could not create note type" in capsys.readouterr().err
+
+
+def test_on_error_updates_panel_and_logs_to_console(capsys):
+    calls = []
+    fake = SimpleNamespace(
+        _pending_explain=(1, "question"),
+        panel=SimpleNamespace(
+            finish_streaming=lambda: calls.append("finish"),
+            set_status=lambda m: calls.append(("status", m)),
+        ),
+    )
+    MistralTutorAddOn._on_error(fake, "boom")
+    assert fake._pending_explain is None
+    assert calls == ["finish", ("status", "boom")]
+    assert "boom" in capsys.readouterr().err  # console log for closed panel
