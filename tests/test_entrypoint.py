@@ -6,10 +6,16 @@ menu-bar title search, and return None (with a visible warning at the call
 site) rather than failing silently.
 """
 
+from types import SimpleNamespace
+
 from mistral_tutor import (
+    NOTE_TYPE_FIELDS,
+    NOTE_TYPE_NAME,
+    MistralTutorAddOn,
     _find_tools_menu,
     _make_explain_link,
     _register_config_action,
+    _register_profile_open_hook,
     _register_toolbar_hook,
 )
 
@@ -191,3 +197,94 @@ def test_register_config_action_failure_warns():
     warnings = []
     assert _register_config_action(mw, "mistral_tutor", "fn", warnings.append) is False
     assert any("config action" in w for w in warnings)
+
+
+# ---------------------------------------------------------------------------
+# First-run note type creation (deferred to profile_did_open: mw.col is None
+# while add-ons load)
+# ---------------------------------------------------------------------------
+
+
+def test_register_profile_open_hook_success():
+    hook = FakeHook()
+    hooks = FakeHooks(profile_did_open=hook)
+    assert _register_profile_open_hook(hooks, "handler", lambda m: None) is True
+    assert hook.handlers == ["handler"]
+
+
+def test_register_profile_open_hook_missing_or_failing():
+    assert _register_profile_open_hook(FakeHooks(), "h", lambda m: None) is False
+    hook = FakeHook(fail=True)
+    warnings = []
+    assert _register_profile_open_hook(FakeHooks(profile_did_open=hook), "h", warnings.append) is False
+    assert any("profile_did_open" in w for w in warnings)
+
+
+class FakeModels:
+    """Records the note-type creation calls on_first_run makes."""
+
+    def __init__(self, existing=None):
+        self.existing = existing
+        self.calls = []
+
+    def by_name(self, name):
+        self.calls.append(("by_name", name))
+        return self.existing
+
+    def new(self, name):
+        self.calls.append(("new", name))
+        return {"name": name}
+
+    def new_field(self, name):
+        self.calls.append(("new_field", name))
+        return {"name": name}
+
+    def add_field(self, note_type, field):
+        self.calls.append(("add_field", field["name"]))
+
+    def new_template(self, name):
+        self.calls.append(("new_template", name))
+        return {"name": name}
+
+    def add_template(self, note_type, template):
+        self.calls.append(("add_template", template["name"], template["qfmt"], template["afmt"]))
+
+    def add_dict(self, note_type):
+        self.calls.append(("add_dict", note_type["name"]))
+
+
+def fake_addon_with_models(models):
+    return SimpleNamespace(mw=SimpleNamespace(col=SimpleNamespace(models=models)))
+
+
+def test_on_first_run_creates_note_type_with_sources_field():
+    models = FakeModels()
+    MistralTutorAddOn.on_first_run(fake_addon_with_models(models))
+    assert ("new", NOTE_TYPE_NAME) in models.calls
+    added_fields = [c[1] for c in models.calls if c[0] == "add_field"]
+    assert added_fields == list(NOTE_TYPE_FIELDS)  # Front, Back, Sources
+    templates = [c for c in models.calls if c[0] == "add_template"]
+    assert len(templates) == 1
+    assert "{{Front}}" in templates[0][2]
+    assert "{{Back}}" in templates[0][3]
+    assert ("add_dict", NOTE_TYPE_NAME) in models.calls
+
+
+def test_on_first_run_noop_when_note_type_exists():
+    models = FakeModels(existing={"name": NOTE_TYPE_NAME})
+    MistralTutorAddOn.on_first_run(fake_addon_with_models(models))
+    assert not any(c[0] == "new" for c in models.calls)
+
+
+def test_on_first_run_without_collection_is_safe_noop():
+    fake = SimpleNamespace(mw=SimpleNamespace(col=None))
+    assert MistralTutorAddOn.on_first_run(fake) is None  # must not raise
+
+
+def test_on_first_run_swallows_errors(capsys):
+    class BadModels:
+        def by_name(self, name):
+            raise RuntimeError("boom")
+
+    MistralTutorAddOn.on_first_run(fake_addon_with_models(BadModels()))  # must not raise
+    assert "could not create note type" in capsys.readouterr().err

@@ -19,6 +19,7 @@ can use fakes; the only Anki import is the guarded ``stripHTMLMedia``.
 from __future__ import annotations
 
 import html
+import importlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -27,10 +28,23 @@ from typing import Callable, List, Optional, Sequence
 
 from .sources import SourceExcerpt, SourceIndex
 
-try:  # Anki runtime only; absent when testing outside Anki.
-    from anki.utils import stripHTMLMedia as _anki_strip_html_media
-except ImportError:  # pragma: no cover - exercised only inside Anki
-    _anki_strip_html_media = None
+
+def _load_anki_strip_html_media(import_module=importlib.import_module):
+    """Import Anki's HTML stripper, preferring the current name
+    ``strip_html_media`` (``stripHTMLMedia`` is deprecated since Anki
+    26.11). Returns None outside Anki."""
+    for name in ("strip_html_media", "stripHTMLMedia"):
+        try:
+            module = import_module("anki.utils")
+        except ImportError:
+            return None
+        fn = getattr(module, name, None)
+        if fn is not None:
+            return fn
+    return None
+
+
+_anki_strip_html_media = _load_anki_strip_html_media()
 
 
 class Side(str, Enum):
@@ -53,9 +67,9 @@ _MEDIA_RE = re.compile(r"<(img|svg|video|audio|object|embed)\b[^>]*>", re.IGNORE
 def strip_html(html_text: str) -> str:
     """Strip Anki's HTML from a rendered card side.
 
-    Uses ``anki.utils.stripHTMLMedia`` inside Anki (handles sound/image
-    placeholders the way Anki itself does); falls back to a stdlib
-    regex-based stripper outside Anki.
+    Uses Anki's own stripper inside Anki (``strip_html_media``, formerly
+    ``stripHTMLMedia``); falls back to a stdlib regex-based stripper
+    outside Anki.
     """
     if not html_text:
         return ""

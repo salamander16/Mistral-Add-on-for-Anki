@@ -37,6 +37,51 @@ def test_strip_html_empty_input():
 
 
 # ---------------------------------------------------------------------------
+# Anki stripper loading (strip_html_media preferred; stripHTMLMedia deprecated)
+# ---------------------------------------------------------------------------
+
+
+def test_load_anki_strip_prefers_new_name():
+    from types import SimpleNamespace
+
+    from mistral_tutor.context import _load_anki_strip_html_media
+
+    fake_utils = SimpleNamespace(
+        strip_html_media=lambda h: "NEW:" + h,
+        stripHTMLMedia=lambda h: "OLD:" + h,
+    )
+    fn = _load_anki_strip_html_media(import_module=lambda name: fake_utils)
+    assert fn("x") == "NEW:x"
+
+
+def test_load_anki_strip_falls_back_to_deprecated_name():
+    from types import SimpleNamespace
+
+    from mistral_tutor.context import _load_anki_strip_html_media
+
+    fake_utils = SimpleNamespace(stripHTMLMedia=lambda h: "OLD:" + h)
+    fn = _load_anki_strip_html_media(import_module=lambda name: fake_utils)
+    assert fn("x") == "OLD:x"
+
+
+def test_load_anki_strip_none_when_anki_missing():
+    from mistral_tutor.context import _load_anki_strip_html_media
+
+    def raising_importer(name):
+        raise ImportError(name)
+
+    assert _load_anki_strip_html_media(import_module=raising_importer) is None
+
+
+def test_load_anki_strip_none_when_neither_name_exists():
+    from types import SimpleNamespace
+
+    from mistral_tutor.context import _load_anki_strip_html_media
+
+    assert _load_anki_strip_html_media(import_module=lambda name: SimpleNamespace()) is None
+
+
+# ---------------------------------------------------------------------------
 # ContextBlock rendering (R5 / section 7)
 # ---------------------------------------------------------------------------
 

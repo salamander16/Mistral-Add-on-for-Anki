@@ -134,6 +134,20 @@ def _register_toolbar_hook(hooks, on_links, on_init, warn) -> bool:
     return False
 
 
+def _register_profile_open_hook(hooks, handler, warn) -> bool:
+    """Register ``handler`` for ``profile_did_open`` (fires when a
+    collection is opened or switched). Returns True when registered."""
+    hook = getattr(hooks, "profile_did_open", None)
+    if hook is None:
+        return False
+    try:
+        hook.append(handler)
+        return True
+    except Exception as exc:
+        warn(f"could not register profile_did_open: {exc}")
+        return False
+
+
 def _register_config_action(mw, module: str, fn, warn) -> bool:
     """Register ``fn`` as the add-ons list "Config" button action (Anki's
     setConfigAction API, verified on 26.11). Without this, the Config
@@ -206,7 +220,12 @@ class MistralTutorAddOn:
         # setConfigAction API). Also ship config.json with the defaults so
         # getConfig()/the Config button have a valid base configuration.
         _register_config_action(self.mw, __name__, self.open_settings, _warn)
-        self.on_first_run()
+        # First-run setup needs an open collection: mw.col is None while
+        # add-ons load (Anki opens the profile afterwards), so defer to
+        # profile_did_open. Without that hook, run immediately (the col
+        # guard inside on_first_run makes that a safe no-op).
+        if not _register_profile_open_hook(gui_hooks, self.on_first_run, _warn):
+            self.on_first_run()
 
     # -- Anki helpers ---------------------------------------------------------
 
@@ -456,10 +475,15 @@ class MistralTutorAddOn:
 
     def on_first_run(self) -> None:
         """Create the dedicated "Mistral Tutor Basic" template note type
-        (Front, Back, Sources) on first run. No existing note type is
-        modified."""
+        (Front, Back, Sources). No existing note type is modified.
+
+        Deferred to profile_did_open because mw.col is None while add-ons
+        load; idempotent, so safe to run on every profile open/switch."""
+        col = getattr(self.mw, "col", None)
+        if col is None:
+            return  # no collection open yet; profile_did_open will call us
         try:
-            models = self.mw.col.models
+            models = col.models
             if models.by_name(NOTE_TYPE_NAME) is not None:
                 return
             note_type = models.new(NOTE_TYPE_NAME)
@@ -474,8 +498,7 @@ class MistralTutorAddOn:
             add = getattr(models, "add_dict", None) or getattr(models, "add")
             add(note_type)
         except Exception as exc:
-            # Never break Anki startup because of first-run setup.
-            print(f"Mistral Tutor: could not create note type: {exc}")
+            _warn(f"could not create note type: {exc}")
 
 
 _addon: Optional[MistralTutorAddOn] = None
