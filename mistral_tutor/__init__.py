@@ -243,6 +243,7 @@ class MistralTutorAddOn:
         # guard inside on_first_run makes that a safe no-op).
         if not _register_profile_open_hook(gui_hooks, _guard(self.on_first_run), _warn):
             self.on_first_run()
+        _warn("initialized OK")
 
     # -- Anki helpers ---------------------------------------------------------
 
