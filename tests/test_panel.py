@@ -49,62 +49,34 @@ def test_panel_module_imports_without_qt():
 
 
 # ---------------------------------------------------------------------------
-# PanelState: "closed" = zero width, only the dotted handle remains
+# PanelState: remembers the width to restore when reopening from zero
 # ---------------------------------------------------------------------------
 
 
-def test_panel_state_starts_closed():
+def test_panel_state_default_width():
     state = PanelState()
-    assert not state.is_expanded()
-    assert state.target_width() == CLOSED_WIDTH
-
-
-def test_panel_state_expand_uses_default_width_initially():
-    state = PanelState()
-    state.expand()
-    assert state.is_expanded()
     assert state.target_width() == DEFAULT_PANEL_WIDTH
 
 
-def test_panel_state_collapse_remembers_sane_width():
+def test_panel_state_remembers_sane_width():
     state = PanelState()
-    state.expand()
-    state.collapse(current_width=500)
-    assert not state.is_expanded()
-    assert state.target_width() == CLOSED_WIDTH
-    state.expand()
-    assert state.target_width() == 500  # restored on reopen
+    state.remember(500)
+    assert state.target_width() == 500
 
 
-def test_panel_state_collapse_ignores_accidental_narrow_drag():
+def test_panel_state_ignores_accidental_narrow_drag():
     state = PanelState()
-    state.expand()
-    state.collapse(current_width=MIN_EXPANDED_WIDTH - 1)
-    state.expand()
-    assert state.target_width() == DEFAULT_PANEL_WIDTH  # not the tiny width
+    state.remember(500)
+    state.remember(MIN_EXPANDED_WIDTH - 1)
+    assert state.target_width() == 500  # narrow drag not remembered
+    state.remember(None)
+    assert state.target_width() == 500
 
 
-def test_panel_state_toggle_alternates_and_remembers_width():
+def test_panel_state_remember_boundary():
     state = PanelState()
-    assert state.toggle(current_width=600) is True  # closed -> open
-    assert state.is_expanded()
-    assert state.toggle(current_width=600) is False  # open -> closed
-    assert not state.is_expanded()
-    assert state.target_width() == CLOSED_WIDTH
-    assert state.toggle() is True  # closed -> open again
-    assert state.target_width() == 600  # remembered width restored
-
-
-def test_panel_state_sync_width_tracks_manual_drags():
-    state = PanelState()
-    state.sync_width(500)
-    assert state.is_expanded()
-    state.sync_width(0)  # dragged all the way to zero
-    assert not state.is_expanded()
-    state.sync_width(CLOSED_WIDTH)  # 1px is still "closed"
-    assert not state.is_expanded()
-    state.sync_width(2)
-    assert state.is_expanded()
+    state.remember(MIN_EXPANDED_WIDTH)
+    assert state.target_width() == MIN_EXPANDED_WIDTH
 
 
 # ---------------------------------------------------------------------------

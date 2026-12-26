@@ -88,52 +88,33 @@ DEFAULT_PANEL_WIDTH = 420
 
 
 class PanelState:
-    """Open/closed state of the side panel plus its remembered width.
+    """Remembers the panel width to restore when reopening from zero.
 
-    "Closed" means zero width: only the dotted separator handle remains
-    visible. The panel widget itself is never hidden, so the handle stays
-    grabbable and the user can drag back up at any time.
+    Open/closed is decided from the dock's ACTUAL width (see
+    ``SidePanel._current_width``), never from a cached flag: a flag synced
+    from resize events can go stale when layout events arrive out of
+    order, which made Explain fail to reopen a closed panel.
     """
 
     def __init__(self) -> None:
-        self._expanded = False
-        self._expanded_width = DEFAULT_PANEL_WIDTH
+        self._width = DEFAULT_PANEL_WIDTH
 
-    def is_expanded(self) -> bool:
-        return self._expanded
-
-    def expand(self) -> None:
-        self._expanded = True
-
-    def collapse(self, current_width: Optional[int] = None) -> None:
-        """Close, remembering a sane width to restore on reopen.
+    def remember(self, current_width: Optional[int]) -> None:
+        """Remember a sane width to restore on reopen.
 
         Widths below ``MIN_EXPANDED_WIDTH`` are ignored (accidental drag);
         the previously remembered width is kept.
         """
         if current_width is not None and current_width >= MIN_EXPANDED_WIDTH:
-            self._expanded_width = current_width
-        self._expanded = False
-
-    def toggle(self, current_width: Optional[int] = None) -> bool:
-        """Flip between open and closed; returns the new state."""
-        if self._expanded:
-            self.collapse(current_width)
-        else:
-            self.expand()
-        return self._expanded
-
-    def sync_width(self, width: int) -> None:
-        """Sync the flag with an actual dock width (manual drag-resizes)."""
-        self._expanded = width > CLOSED_WIDTH
+            self._width = current_width
 
     def target_width(self) -> int:
-        """Dock width for the current state."""
-        return self._expanded_width if self._expanded else CLOSED_WIDTH
+        """Width to restore when reopening the panel."""
+        return self._width
 
 
 try:
-    from aqt.qt import QDockWidget, QTimer, QWidget, Qt
+    from aqt.qt import QApplication, QDockWidget, QEvent, QTimer, QWidget, Qt
     from aqt.webview import AnkiWebView
 
     QT_AVAILABLE = True
@@ -167,7 +148,6 @@ if QT_AVAILABLE:
             self.current_card_id: Optional[int] = None
             self.current_side: str = "question"
             self._state = PanelState()
-            self._applying = False
 
             self.setObjectName("MistralTutorSidePanel")
             self.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea)
@@ -186,51 +166,66 @@ if QT_AVAILABLE:
 
             self.mw.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self)
             # Start closed (zero width): only the dotted handle is visible.
-            # Applied once the main window is shown — resizeDocks needs a
-            # visible window to take effect reliably.
-            QTimer.singleShot(0, self._apply_state)
+            # Try immediately, and again once the main window is shown —
+            # resizeDocks needs a visible window to take effect reliably.
+            self._apply_width(CLOSED_WIDTH)
+            QTimer.singleShot(0, lambda: self._apply_width(CLOSED_WIDTH))
 
         # -- public API (class diagram) ---------------------------------------
 
+        def _current_width(self) -> int:
+            """Actual dock width, flushing pending layout first.
+
+            ``resizeDocks`` applies sizes through the event loop, so a plain
+            ``width()`` read can be stale; flushing LayoutRequest events
+            makes the read reflect the latest requested size.
+            """
+            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+            return self.width()
+
         def is_expanded(self) -> bool:
             """True when the panel has visible width; False = closed to zero."""
-            return self._state.is_expanded()
+            return self._current_width() > CLOSED_WIDTH
 
         def toggle(self) -> None:
             """Close to zero width or reopen — the panel is never hidden."""
-            self._state.toggle(self.width())
-            self._apply_state()
+            width = self._current_width()
+            if width > CLOSED_WIDTH:
+                self._state.remember(width)
+                self._apply_width(CLOSED_WIDTH)
+            else:
+                self._apply_width(self._state.target_width())
 
         def expand(self) -> None:
             """Reopen to the remembered width (Explain, toggle shortcut)."""
-            if self._state.is_expanded():
+            if self.is_expanded():
                 return
-            self._state.expand()
-            self._apply_state()
+            self._apply_width(self._state.target_width())
 
         def collapse(self) -> None:
             """Close to zero width, remembering the current width."""
-            if not self._state.is_expanded():
+            width = self._current_width()
+            if width <= CLOSED_WIDTH:
                 return
-            self._state.collapse(self.width())
-            self._apply_state()
+            self._state.remember(width)
+            self._apply_width(CLOSED_WIDTH)
 
-        def _apply_state(self) -> None:
-            """Resize the dock to the state's target width (never hide it)."""
-            self._applying = True
-            try:
-                self.setVisible(True)  # closed means zero width, not hidden
-                self.mw.resizeDocks(
-                    [self], [self._state.target_width()], Qt.Orientation.Horizontal
-                )
-            finally:
-                self._applying = False
+        def _apply_width(self, width: int) -> None:
+            """Resize the dock (never hide it: closed means zero width)."""
+            self.setVisible(True)
+            self.mw.resizeDocks([self], [width], Qt.Orientation.Horizontal)
 
         def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
-            """Keep the state flag in sync with manual drag-resizes."""
+            """Remember sane widths from manual drags.
+
+            Open/closed decisions always use the actual width (see
+            _current_width), so this only feeds the remembered width —
+            remember() itself ignores sub-MIN_EXPANDED_WIDTH sizes, which
+            keeps closes and tiny drags from being stored.
+            """
             super().resizeEvent(event)
-            if getattr(self, "_state", None) is not None and not self._applying:
-                self._state.sync_width(event.size().width())
+            if getattr(self, "_state", None) is not None:
+                self._state.remember(event.size().width())
 
         def set_idle(self) -> None:
             """Panel goes idle outside review mode."""
