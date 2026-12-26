@@ -22,7 +22,7 @@ import json
 import os
 from typing import Callable, List, Optional, Tuple
 
-from .storage import ChatHistoryStorage, ChatMessage, ExplainStorage, StoredExplanation
+from .storage import ChatHistoryStorage
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 MATHJAX_PATH = os.path.join(WEB_DIR, "vendor", "mathjax", "tex-chtml-full.js")
@@ -151,7 +151,6 @@ if QT_AVAILABLE:
             self,
             mw,
             history_storage: ChatHistoryStorage,
-            explain_storage: ExplainStorage,
             on_user_message: Callable[[str], None],
             on_regenerate: Callable[[], None],
             on_stop: Callable[[], None],
@@ -160,7 +159,6 @@ if QT_AVAILABLE:
             super().__init__("Mistral Tutor", mw)
             self.mw = mw
             self.history_storage = history_storage
-            self.explain_storage = explain_storage
             self._on_user_message = on_user_message
             self._on_regenerate = on_regenerate
             self._on_stop = on_stop
@@ -262,21 +260,16 @@ if QT_AVAILABLE:
             self._eval(f"setIdle()")
 
         def load_conversation(self, card_id: int, side: str = "question") -> None:
-            """Restore the stored per-card conversation (collapsed at the
-            top) and any stored explanation for this card and side (R1/R3)."""
+            """Restore only the stored per-card conversation (collapsed at
+            the top). Explain output appears only when Explain is pressed."""
             self.current_card_id = card_id
             self.current_side = side
             messages = self.history_storage.load(card_id, max_turns=10**9)
-            explanation = self.explain_storage.get(card_id, side)
             self._eval(
-                "loadConversation({messages}, {explanation})".format(
+                "loadConversation({messages})".format(
                     messages=js_str(json.dumps([
                         {"role": m.role, "content": m.content} for m in messages
                     ])),
-                    explanation=js_str(json.dumps(
-                        {"side": explanation.side, "text": explanation.text}
-                        if explanation else None
-                    )),
                 )
             )
 
@@ -291,8 +284,7 @@ if QT_AVAILABLE:
             self._eval(f"setStatus({js_str(text)})")
 
         def show_explanation(self, side: str, text: str) -> None:
-            """Display a stored or freshly generated explanation, with the
-            Regenerate control next to it (R3)."""
+            """Append a stored explanation to the normal chat message list."""
             self._eval(f"showExplanation({js_str(side)}, {js_str(text)})")
 
         def clear_chat(self) -> None:
@@ -305,10 +297,11 @@ if QT_AVAILABLE:
             self._eval("finishStreaming()")
 
         def begin_explanation_stream(self, side: str) -> None:
-            """Start streaming a fresh explanation into the explanation box."""
+            """Stream a fresh explanation as a normal assistant message."""
             self._eval(f"beginExplanationStream({js_str(side)})")
 
         def append_explanation_token(self, text: str) -> None:
+            """Push one token into the normal assistant message."""
             self._eval(f"renderExplanationToken({js_str(text)})")
 
         # -- pycmd bridge ------------------------------------------------------

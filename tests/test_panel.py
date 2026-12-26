@@ -102,6 +102,20 @@ def test_load_panel_html_script_tags_stay_balanced():
     assert html.count("<script") == html.count("</script>")
 
 
+def test_explain_output_has_no_separate_window():
+    html = load_panel_html()
+    assert 'id="explanation"' not in html
+    assert 'id="expl-body"' not in html
+    assert 'id="regenerate-btn"' in html  # moved to the chat toolbar
+    assert "var el = appendMessage(\"assistant\", text);" in html
+
+
+def test_card_load_does_not_restore_explain_output():
+    html = load_panel_html()
+    assert "function loadConversation(messagesJson)" in html
+    assert "explanationJson" not in html
+
+
 # ---------------------------------------------------------------------------
 # is_closed: drag-close leaves a sliver (~8px), not 0 — threshold must cover it
 # ---------------------------------------------------------------------------

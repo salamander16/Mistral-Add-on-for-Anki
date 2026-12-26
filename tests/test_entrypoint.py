@@ -12,6 +12,8 @@ from mistral_tutor import (
     NOTE_TYPE_FIELDS,
     NOTE_TYPE_NAME,
     MistralTutorAddOn,
+    RequestMode,
+    Side,
     _find_tools_menu,
     _guard,
     _make_explain_link,
@@ -362,3 +364,49 @@ def test_state_did_change_still_accepts_object_states():
     MistralTutorAddOn._on_state_did_change(fake, SimpleNamespace(state="review"), "overview")
 
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Explain output uses the normal chat stream and is shown only on demand
+# ---------------------------------------------------------------------------
+
+
+def test_explain_stored_output_is_shown_when_button_is_pressed():
+    calls = []
+    card = SimpleNamespace(id=7)
+    fake = SimpleNamespace(
+        _current_card=lambda: card,
+        side=Side.QUESTION,
+        explain_storage=SimpleNamespace(
+            get=lambda card_id, side: SimpleNamespace(text="cached explanation")
+        ),
+        panel=SimpleNamespace(
+            is_expanded=lambda: True,
+            show_explanation=lambda side, text: calls.append((side, text)),
+        ),
+        _start_explain_request=lambda card, side: calls.append("unexpected API request"),
+    )
+
+    MistralTutorAddOn.on_explain(fake)
+
+    assert calls == [("question", "cached explanation")]
+
+
+def test_explain_stream_finish_does_not_append_full_text_twice():
+    calls = []
+    fake = SimpleNamespace(
+        worker=SimpleNamespace(last_mode=RequestMode.EXPLAIN),
+        _pending_explain=(7, Side.QUESTION),
+        explain_storage=SimpleNamespace(
+            put=lambda card_id, side, text: calls.append(("put", card_id, side, text))
+        ),
+        panel=SimpleNamespace(
+            finish_streaming=lambda: calls.append("finish"),
+            show_explanation=lambda side, text: calls.append(("duplicate", side, text)),
+        ),
+    )
+
+    MistralTutorAddOn._on_request_finished(fake, "streamed explanation")
+
+    assert fake._pending_explain is None
+    assert calls == [("put", 7, "question", "streamed explanation"), "finish"]

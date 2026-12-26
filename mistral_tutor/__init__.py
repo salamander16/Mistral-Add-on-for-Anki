@@ -224,7 +224,6 @@ class MistralTutorAddOn:
         self.panel = SidePanel(
             mw,
             history_storage=self.history_storage,
-            explain_storage=self.explain_storage,
             on_user_message=_guard(self.on_user_message),
             on_regenerate=_guard(self.on_regenerate),
             on_stop=_guard(self.on_stop),
@@ -438,8 +437,8 @@ class MistralTutorAddOn:
         self._start_explain_request(card, side)
 
     def on_regenerate(self) -> None:
-        """Regenerate control next to a stored explanation: force one fresh
-        API request; the stored copy for this card and side is overwritten."""
+        """Regenerate toolbar control: force one fresh API request; the
+        stored copy for this card and side is overwritten."""
         card = self._current_card()
         if card is None:
             self.panel.set_status("No card under review.")
@@ -479,11 +478,11 @@ class MistralTutorAddOn:
             if pending is not None and full_text.strip():
                 card_id, side = pending
                 # Generated once, then stored; later presses are served
-                # locally. Regenerate overwrites via put().
+                # locally. Regenerate overwrites via put(). The streamed
+                # tokens are already in the normal chat message, so finishing
+                # must not append the full text a second time.
                 self.explain_storage.put(card_id, side.value, full_text)
-                self.panel.show_explanation(side.value, full_text)
-            else:
-                self.panel.finish_streaming()
+            self.panel.finish_streaming()
             return
         # CHAT: persist the assistant reply next to the stored user message.
         card = self._current_card()

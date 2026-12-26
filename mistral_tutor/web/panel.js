@@ -4,7 +4,6 @@
 
 var currentAssistantEl = null;
 var streaming = false;
-var streamingExplanation = false;
 
 function pycmdSafe(cmd) {
   // Anki injects pycmd into the webview page.
@@ -66,15 +65,13 @@ function setStatus(text) {
 
 function updateEmptyState() {
   var messages = document.getElementById("messages");
-  var explanation = document.getElementById("explanation");
-  var explanationOpen = explanation.style.display === "block";
-  document.getElementById("welcome").hidden =
-    messages.children.length > 0 || explanationOpen;
+  document.getElementById("welcome").hidden = messages.children.length > 0;
 }
 
 function setIdle() {
   setStatus("Not reviewing a card right now.");
   document.getElementById("input").disabled = true;
+  document.getElementById("regenerate-btn").hidden = true;
   streaming = false;
   currentAssistantEl = null;
 }
@@ -114,33 +111,37 @@ function renderToken(text) {
 }
 
 function finishStreaming() {
-  // Typeset once streaming ends (chat message and explanation box).
+  // Typeset once streaming ends.
   if (currentAssistantEl) { typesetMath(currentAssistantEl); }
-  if (streamingExplanation) { typesetMath(document.getElementById("expl-body")); }
   streaming = false;
-  streamingExplanation = false;
   currentAssistantEl = null;
   setStatus("");
 }
 
-function beginExplanationStream(side) {
-  var box = document.getElementById("explanation");
-  document.getElementById("expl-header").textContent =
-    "Explanation (" + side + " side) — generating…";
-  var body = document.getElementById("expl-body");
-  body.dataset.raw = "";
-  body.innerHTML = "";
-  box.style.display = "block";
+function setRegenerateVisible(visible) {
+  document.getElementById("regenerate-btn").hidden = !visible;
+}
+
+function removeExplanationMessages() {
+  var messages = document.getElementById("messages");
+  var existing = messages.querySelectorAll(".msg.explanation");
+  for (var i = 0; i < existing.length; i++) {
+    existing[i].remove();
+  }
   updateEmptyState();
-  streamingExplanation = true;
+}
+
+function beginExplanationStream(side) {
+  // Explain uses the same message list and token renderer as typed chat.
+  removeExplanationMessages();
+  beginAssistantMessage();
+  currentAssistantEl.classList.add("explanation");
+  currentAssistantEl.dataset.explanationSide = side;
+  setRegenerateVisible(true);
 }
 
 function renderExplanationToken(text) {
-  if (!streamingExplanation) { return; }
-  var body = document.getElementById("expl-body");
-  var raw = (body.dataset.raw || "") + text;
-  body.dataset.raw = raw;
-  body.innerHTML = formatText(raw);
+  renderToken(text);
 }
 
 function sendUserMessage() {
@@ -171,7 +172,7 @@ function onClearClicked() {
 
 function clearChat() {
   document.getElementById("messages").innerHTML = "";
-  hideExplanation();
+  setRegenerateVisible(false);
   finishStreaming();
 }
 
@@ -181,24 +182,16 @@ function onRegenerateClicked() {
 }
 
 function showExplanation(side, text) {
-  var box = document.getElementById("explanation");
-  document.getElementById("expl-header").textContent =
-    "Stored explanation (" + side + " side)";
-  var body = document.getElementById("expl-body");
-  body.dataset.raw = text;
-  body.innerHTML = formatText(text);
-  box.style.display = "block";
-  updateEmptyState();
-  typesetMath(body);
+  // Stored Explain output is shown on demand as an ordinary Mistral message.
   finishStreaming();
+  removeExplanationMessages();
+  var el = appendMessage("assistant", text);
+  el.classList.add("explanation");
+  el.dataset.explanationSide = side;
+  setRegenerateVisible(true);
 }
 
-function hideExplanation() {
-  document.getElementById("explanation").style.display = "none";
-  updateEmptyState();
-}
-
-function loadConversation(messagesJson, explanationJson) {
+function loadConversation(messagesJson) {
   clearChat();
   document.getElementById("input").disabled = false;
   var messages = JSON.parse(messagesJson || "[]");
@@ -217,10 +210,6 @@ function loadConversation(messagesJson, explanationJson) {
     });
     document.getElementById("messages").appendChild(details);
     typesetMath(details);
-  }
-  var explanation = JSON.parse(explanationJson || "null");
-  if (explanation) {
-    showExplanation(explanation.side, explanation.text);
   }
   updateEmptyState();
   setStatus("");
