@@ -1,5 +1,5 @@
 """Tests for config.py: defaults, deck folder mapping, and the API key
-resolution order (design doc section 5). All keys here are fake."""
+resolution order. All keys here are fake."""
 
 import json
 import os
@@ -23,7 +23,7 @@ FAKE_FILE_KEY = "fake-file-key-0003"
 
 
 # ---------------------------------------------------------------------------
-# Defaults mirror the spec's JSON (section 5)
+# Defaults mirror the shipped config.json
 # ---------------------------------------------------------------------------
 
 
@@ -37,7 +37,8 @@ def test_defaults_match_spec(make_config):
     assert config.toggle_shortcut == "Ctrl+Shift+M"
     assert config.explain_shortcut == "Ctrl+Shift+E"
     assert config.send_card_on_grade_help is True
-    assert "Secure Software*" in config.deck_sources
+    assert config.deck_sources == {}
+    assert config.system_prompt == ""
 
 
 def test_default_config_dict_has_no_api_key_field():
@@ -53,20 +54,20 @@ def test_to_dict_never_contains_api_key(make_config):
 
 
 # ---------------------------------------------------------------------------
-# Deck folder mapping (R4)
+# Deck folder mapping
 # ---------------------------------------------------------------------------
 
 
 def test_resolve_deck_folder_exact_and_subdeck(make_config, tmp_path):
-    config = make_config(values={"deck_sources": {"Machine Learning": str(tmp_path)}})
-    assert config.resolve_deck_folder("Machine Learning") == str(tmp_path)
-    assert config.resolve_deck_folder("Machine Learning::Week 3") == str(tmp_path)
+    config = make_config(values={"deck_sources": {"Biology": str(tmp_path)}})
+    assert config.resolve_deck_folder("Biology") == str(tmp_path)
+    assert config.resolve_deck_folder("Biology::Week 3") == str(tmp_path)
 
 
 def test_resolve_deck_folder_wildcard(make_config, tmp_path):
-    config = make_config(values={"deck_sources": {"Secure Software*": str(tmp_path)}})
-    assert config.resolve_deck_folder("Secure Software::Week 1") == str(tmp_path)
-    assert config.resolve_deck_folder("Secure Software Exam") == str(tmp_path)
+    config = make_config(values={"deck_sources": {"History*": str(tmp_path)}})
+    assert config.resolve_deck_folder("History::Week 1") == str(tmp_path)
+    assert config.resolve_deck_folder("History Exam") == str(tmp_path)
     assert config.resolve_deck_folder("Other Deck") is None
 
 
@@ -81,8 +82,49 @@ def test_resolve_deck_folder_no_match_or_empty(make_config):
     assert config.resolve_deck_folder("") is None
 
 
+def test_resolve_deck_folder_nearest_ancestor_wins(make_config, tmp_path):
+    """Hierarchical fallback: the most specific mapped ancestor is used."""
+    general = tmp_path / "general"
+    general.mkdir()
+    specific = tmp_path / "specific"
+    specific.mkdir()
+    config = make_config(
+        values={
+            "deck_sources": {
+                "Biology": str(general),
+                "Biology::Week 3": str(specific),
+            }
+        }
+    )
+    # Two levels below the specific mapping: nearest ancestor wins.
+    assert config.resolve_deck_folder("Biology::Week 3::Neurons") == str(specific)
+    # Only the general mapping applies here.
+    assert config.resolve_deck_folder("Biology::Week 1") == str(general)
+    assert config.resolve_deck_folder("Biology") == str(general)
+
+
+def test_resolve_deck_folder_walks_up_to_top_level(make_config, tmp_path):
+    config = make_config(values={"deck_sources": {"Biology": str(tmp_path)}})
+    assert (
+        config.resolve_deck_folder("Biology::Week 3::Neurons::Synapses") == str(tmp_path)
+    )
+    assert config.resolve_deck_folder("Chemistry::Week 1") is None
+
+
+def test_resolve_deck_folder_exact_beats_wildcard_at_same_level(make_config, tmp_path):
+    wild = tmp_path / "wild"
+    wild.mkdir()
+    exact = tmp_path / "exact"
+    exact.mkdir()
+    config = make_config(
+        values={"deck_sources": {"Bio*": str(wild), "Biology": str(exact)}}
+    )
+    assert config.resolve_deck_folder("Biology") == str(exact)
+    assert config.resolve_deck_folder("Biochemistry") == str(wild)
+
+
 # ---------------------------------------------------------------------------
-# API key resolution order: keychain -> env -> secrets.json (section 5)
+# API key resolution order: keychain -> env -> secrets.json
 # ---------------------------------------------------------------------------
 
 
@@ -166,8 +208,10 @@ def test_set_api_key_falls_back_to_secrets_file_with_chmod_600(make_config, tmp_
 
     secrets = tmp_path / "secrets.json"
     assert secrets.exists()
-    mode = stat.S_IMODE(os.stat(secrets).st_mode)
-    assert mode == 0o600
+    if os.name == "posix":
+        # Windows has no POSIX mode bits; the chmod is a no-op there.
+        mode = stat.S_IMODE(os.stat(secrets).st_mode)
+        assert mode == 0o600
     assert json.loads(secrets.read_text(encoding="utf-8"))["mistral_api_key"] == FAKE_FILE_KEY
     assert config.get_api_key() == FAKE_FILE_KEY
 
@@ -215,6 +259,16 @@ def test_update_applies_new_values(make_config):
     assert config.max_history_turns == 10
     # Untouched values persist.
     assert config.temperature == 0.3
+
+
+def test_system_prompt_override_round_trips(make_config):
+    """The prompt is user-configurable; empty means the built-in default."""
+    config = make_config(values={"system_prompt": "You are a helpful tutor."})
+    assert config.system_prompt == "You are a helpful tutor."
+    assert config.to_dict()["system_prompt"] == "You are a helpful tutor."
+    assert make_config().system_prompt == ""
+    config.update({"system_prompt": "Custom prompt"})
+    assert config.system_prompt == "Custom prompt"
 
 
 # ---------------------------------------------------------------------------

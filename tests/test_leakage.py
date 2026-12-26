@@ -1,4 +1,4 @@
-"""API-key leakage guards (design doc section 5): the add-on is developed
+"""API-key leakage guards: the add-on is developed
 in a public repo, so these tests fail if a key could be committed or leaked.
 
 All key-like strings in the test suite itself are explicitly fake; the
@@ -57,7 +57,7 @@ def test_scanner_negative_control_catches_planted_key():
 
 def test_gitignore_protects_secrets_files():
     gitignore = os.path.join(REPO_ROOT, ".gitignore")
-    assert os.path.isfile(gitignore), ".gitignore must exist (design doc section 5)"
+    assert os.path.isfile(gitignore), ".gitignore must exist"
     with open(gitignore, encoding="utf-8") as handle:
         content = handle.read()
     assert "secrets.json" in content

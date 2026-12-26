@@ -1,5 +1,5 @@
 """Tests for context.py: HTML stripping, ContextBlock rendering, and the
-ContextBuilder rules (cloze safety, back-only-after-reveal, R4/R5)."""
+ContextBuilder rules (cloze safety, back-only-after-reveal)."""
 
 from mistral_tutor.context import (
     ContextBlock,
@@ -82,7 +82,7 @@ def test_load_anki_strip_none_when_neither_name_exists():
 
 
 # ---------------------------------------------------------------------------
-# ContextBlock rendering (R5 / section 7)
+# ContextBlock rendering
 # ---------------------------------------------------------------------------
 
 
@@ -91,13 +91,13 @@ def make_block(**overrides):
         side=Side.QUESTION,
         card_front="What is backpropagation?",
         card_back=None,
-        deck_path="Machine Learning::Week 3",
+        deck_path="Biology::Week 3",
         tags=["backpropagation", "gradients"],
         note_type="Basic",
         is_cloze=False,
-        source_files=["w03-backprop.pdf"],
+        source_files=["lecture03.pdf"],
         source_excerpts=[
-            SourceExcerpt("w03-backprop.pdf", "3.2", "chain rule text", score=1.0)
+            SourceExcerpt("lecture03.pdf", "3.2", "chain rule text", score=1.0)
         ],
     )
     fields.update(overrides)
@@ -125,11 +125,11 @@ def test_render_answer_side_includes_card_back():
 
 def test_render_contains_deck_tags_note_type_and_sources():
     rendered = make_block().render()
-    assert "DECK: Machine Learning::Week 3" in rendered
+    assert "DECK: Biology::Week 3" in rendered
     assert "TAGS: backpropagation, gradients" in rendered
     assert "NOTE TYPE: Basic" in rendered
-    assert "- w03-backprop.pdf" in rendered
-    assert "[w03-backprop.pdf, 3.2]" in rendered
+    assert "- lecture03.pdf" in rendered
+    assert "[lecture03.pdf, 3.2]" in rendered
     assert "chain rule text" in rendered
 
 
@@ -146,7 +146,7 @@ def test_render_empty_sources_and_excerpts():
 
 
 # ---------------------------------------------------------------------------
-# ContextBuilder (R2, R4, R5, section 9.4)
+# ContextBuilder
 # ---------------------------------------------------------------------------
 
 
@@ -163,7 +163,7 @@ def make_builder(make_config, db_path, deck_sources=None, max_source_tokens=6000
 
 
 def test_builder_uses_rendered_sides_not_raw_fields(make_config, db_path):
-    """Cloze safety (section 9.4): the builder must use card.question() /
+    """Cloze safety: the builder must use card.question() /
     card.answer(), never raw note fields."""
     builder, _, _ = make_builder(make_config, db_path)
     note = FakeNote(fields={"Front": "RAW {{c1::Paris}} FIELD", "Back": "RAW BACK"})
@@ -218,7 +218,7 @@ def test_builder_collects_tags_deck_note_type_and_cloze_flag(make_config, db_pat
     assert block.is_cloze is True
 
 
-def test_resolve_source_files_deck_folder_and_note_links(make_config, db_path, tmp_path):
+def test_resolve_source_files_card_level_entries_win(make_config, db_path, tmp_path):
     folder = tmp_path / "ml"
     folder.mkdir()
     (folder / "a.md").write_text("alpha", encoding="utf-8")
@@ -230,11 +230,9 @@ def test_resolve_source_files_deck_folder_and_note_links(make_config, db_path, t
     note = FakeNote(fields={"Sources": "a.md, b.md, missing.md"})
 
     resolved = builder.resolve_source_files(note, "ML::Week 3")
-    assert resolved[0] == str(folder)
-    assert str(folder / "a.md") in resolved
-    assert str(folder / "b.md") in resolved
+    # Card level wins: only the note's own files, not the deck folder.
     # Missing files are skipped.
-    assert not any("missing.md" in path for path in resolved)
+    assert resolved == [str(folder / "a.md"), str(folder / "b.md")]
 
 
 def test_resolve_source_files_without_note_field_returns_folder_only(make_config, db_path, tmp_path):
@@ -373,6 +371,120 @@ def test_resolve_source_files_empty_field_name_and_entries(make_config, db_path,
     assert builder.resolve_source_files(note, "ML::Week 3") == [str(folder)]
 
     # Empty entries in the Sources list are skipped; missing files too.
+    # Card level wins over the deck folder.
     config.note_source_field = "Sources"
     note = FakeNote(fields={"Sources": "a.md, , ,missing.md"})
-    assert builder.resolve_source_files(note, "ML::Week 3") == [str(folder), str(folder / "a.md")]
+    assert builder.resolve_source_files(note, "ML::Week 3") == [str(folder / "a.md")]
+
+
+def test_build_context_block_scopes_retrieval_to_resolved_folder(make_config, db_path, tmp_path):
+    """A card only retrieves excerpts from its own deck's folder, even when
+    other decks' files are already in the shared cache."""
+    folder_a = tmp_path / "a"
+    folder_a.mkdir()
+    folder_b = tmp_path / "b"
+    folder_b.mkdir()
+    (folder_a / "a.md").write_text(
+        "# Alpha\ngradient descent material", encoding="utf-8"
+    )
+    (folder_b / "b.md").write_text(
+        "# Beta\ngradient cooking material", encoding="utf-8"
+    )
+    builder, _, index = make_builder(
+        make_config,
+        db_path,
+        deck_sources={"ML": str(folder_a), "Other": str(folder_b)},
+    )
+    # The other deck's files are already indexed in the shared cache.
+    index.index_folder(str(folder_b))
+
+    card = FakeCard(question="How does gradient descent work?", answer="...", note=FakeNote())
+    block = builder.build_context_block(card, Side.QUESTION, question_text="gradient descent")
+
+    assert block.source_excerpts
+    assert {e.file_name for e in block.source_excerpts} == {"a.md"}
+
+
+def test_resolve_source_files_card_directory_entry(make_config, db_path, tmp_path):
+    """A card can link a whole directory via its source field."""
+    folder = tmp_path / "ml"
+    folder.mkdir()
+    chapter = folder / "week3"
+    chapter.mkdir()
+    (chapter / "notes.md").write_text("neuron notes", encoding="utf-8")
+    builder, _, _ = make_builder(make_config, db_path, deck_sources={"ML": str(folder)})
+    note = FakeNote(fields={"Sources": "week3"})
+    assert builder.resolve_source_files(note, "ML::Week 3") == [str(chapter)]
+
+
+def test_resolve_source_files_absolute_path_without_deck_mapping(make_config, db_path, tmp_path):
+    """Absolute card entries work even when no deck is mapped."""
+    builder, _, _ = make_builder(make_config, db_path, deck_sources={})
+    source = tmp_path / "loose.md"
+    source.write_text("loose material", encoding="utf-8")
+    note = FakeNote(fields={"Sources": str(source)})
+    assert builder.resolve_source_files(note, "Unmapped::Deck") == [str(source)]
+
+
+def test_resolve_source_files_relative_entry_needs_deck_folder(make_config, db_path, tmp_path):
+    builder, _, _ = make_builder(make_config, db_path, deck_sources={})
+    note = FakeNote(fields={"Sources": "relative.md"})
+    assert builder.resolve_source_files(note, "Unmapped::Deck") == []
+
+
+def test_build_context_block_retrieves_from_card_linked_directory(make_config, db_path, tmp_path):
+    """End-to-end: a card linked to a directory retrieves from that directory."""
+    folder = tmp_path / "ml"
+    folder.mkdir()
+    chapter = folder / "week3"
+    chapter.mkdir()
+    (chapter / "notes.md").write_text(
+        "# Neurons\ngradient signals travel along neurons", encoding="utf-8"
+    )
+    builder, _, _ = make_builder(make_config, db_path, deck_sources={"ML": str(folder)})
+    note = FakeNote(fields={"Sources": "week3"})
+    card = FakeCard(question="How do gradient signals travel?", answer="...", note=note)
+
+    block = builder.build_context_block(card, Side.QUESTION, question_text="gradient signals neurons")
+
+    assert block.source_excerpts
+    assert {e.file_name for e in block.source_excerpts} == {"notes.md"}
+
+
+def test_resolve_source_files_tolerates_html_from_generators(make_config, db_path, tmp_path):
+    """Generator-written Sources fields may contain <br>-joined HTML citations;
+    non-path citation parts (e.g. 'section 1.1') are skipped."""
+    folder = tmp_path / "ml"
+    folder.mkdir()
+    (folder / "a.md").write_text("alpha", encoding="utf-8")
+    (folder / "b.md").write_text("beta", encoding="utf-8")
+    builder, _, _ = make_builder(make_config, db_path, deck_sources={"ML": str(folder)})
+    note = FakeNote(fields={"Sources": "a.md, section 1.1<br>b.md, section 2.2"})
+    resolved = builder.resolve_source_files(note, "ML::Week 3")
+    assert resolved == [str(folder / "a.md"), str(folder / "b.md")]
+
+
+# ---------------------------------------------------------------------------
+# Coverage addition: strip_html delegating to Anki's stripper (context.py:76)
+# ---------------------------------------------------------------------------
+
+
+def test_strip_html_delegates_to_anki_stripper_when_available(monkeypatch):
+    """When the module-level _anki_strip_html_media is set (inside Anki),
+    strip_html returns that stripper's output .strip()ed instead of running
+    the stdlib regex fallback."""
+    import mistral_tutor.context as context_module
+
+    calls = []
+
+    def fake_anki_strip(html_text):
+        calls.append(html_text)
+        return "  " + html_text.upper() + "  "
+
+    monkeypatch.setattr(context_module, "_anki_strip_html_media", fake_anki_strip)
+
+    # Tags survive (the stdlib fallback would have removed them), the fake
+    # was called with the raw input, and its output is stripped of the
+    # surrounding whitespace.
+    assert strip_html("<b>hello</b>") == "<B>HELLO</B>"
+    assert calls == ["<b>hello</b>"]

@@ -1,12 +1,11 @@
-"""Context builder: assembles the CONTEXT block sent with every API call
-(design doc section 2.2 / R5, section 7).
+"""Context builder: assembles the CONTEXT block sent with every API call.
 
-Key rules implemented here, straight from the spec:
+Key rules implemented here:
 
-- Cloze safety (section 9.4): uses Anki's *rendered* ``card.question()`` /
+- Cloze safety: uses Anki's *rendered* ``card.question()`` /
   ``card.answer()``, never raw note fields, so a hidden cloze deletion
   appears as ``[...]`` and the answer is never leaked before it is revealed.
-- Back only after reveal (R2/R5): ``card_back`` is only filled when
+- Back only after reveal: ``card_back`` is only filled when
   ``side == Side.ANSWER``.
 - HTML is stripped with ``anki.utils.stripHTMLMedia`` when running inside
   Anki, with a stdlib fallback so this module stays importable and testable
@@ -103,7 +102,7 @@ class ContextBlock:
 
     def render(self) -> str:
         """Render the CONTEXT block as text (appended as a second system
-        message after the static system prompt, design doc section 7)."""
+        message after the static system prompt)."""
         lines: List[str] = []
         lines.append(f"DECK: {self.deck_path or 'unknown'}")
         lines.append(f"TAGS: {', '.join(self.tags) if self.tags else 'none'}")
@@ -198,7 +197,7 @@ def _note_field(note, field_name: str) -> str:
 
 
 class ContextBuilder:
-    """Builds the ContextBlock for every API call (R5)."""
+    """Builds the ContextBlock for every API call."""
 
     def __init__(
         self,
@@ -211,29 +210,42 @@ class ContextBuilder:
         # In Anki: lambda card: mw.col.decks.name(card.did)
         self._deck_name_resolver = deck_name_resolver or (lambda card: "")
 
-    # -- source file resolution (R4) ----------------------------------------
+    # -- source file resolution -----------------------------------------------
 
     def resolve_source_files(self, note, deck_path: str) -> List[str]:
-        """Deck folder (always on) plus per-note ``Sources`` field entries
-        (optional narrowing), resolved against the deck folder.
+        """Resolve the source paths for one card, as a fallback chain:
 
-        Returns a list of paths: the deck folder first (a directory, meaning
-        everything in it is searchable), then each existing per-note file.
+        1. Card level: entries in the note's source field (``Sources`` by
+           default). Entries may be files OR directories; absolute and ``~``
+           paths work on their own, relative ones resolve against the deck
+           folder. When at least one entry resolves, only those are used.
+        2. Deck level: the nearest mapped ancestor folder (hierarchical
+           deck lookup), used when the card has no resolvable entries.
+
+        Returns the resolved files/directories, or [] when nothing resolves.
         """
-        resolved: List[str] = []
         folder = self.config.resolve_deck_folder(deck_path)
-        if folder:
-            resolved.append(folder)
         raw = _note_field(note, self.config.note_source_field)
-        if raw.strip() and folder:
-            for name in raw.split(","):
-                name = name.strip()
-                if not name:
+        if raw.strip():
+            # Tolerate generator-written HTML (e.g. <br>-joined citations):
+            # strip tags, then split entries on commas and newlines.
+            raw = strip_html(raw)
+            resolved: List[str] = []
+            for entry in re.split(r"[,\n]", raw):
+                entry = entry.strip()
+                if not entry:
                     continue
-                path = os.path.normpath(os.path.join(os.path.expanduser(folder), name))
-                if os.path.isfile(path):
+                path = os.path.expanduser(entry)
+                if not os.path.isabs(path):
+                    if not folder:
+                        continue  # relative entries need a deck folder
+                    path = os.path.join(folder, path)
+                path = os.path.normpath(path)
+                if os.path.isfile(path) or os.path.isdir(path):
                     resolved.append(path)
-        return resolved
+            if resolved:
+                return resolved
+        return [folder] if folder else []
 
     # -- context block assembly ----------------------------------------------
 
@@ -252,7 +264,7 @@ class ContextBuilder:
         note_type_name, is_cloze = _note_type_info(note)
         deck_path = self._deck_name_resolver(card) or ""
         source_paths = self.resolve_source_files(note, deck_path)
-        source_files = [os.path.basename(p) if os.path.isfile(p) else p for p in source_paths]
+        source_files = [os.path.basename(os.path.normpath(p)) for p in source_paths]
         return CardSnapshot(
             side=side,
             card_front=card_front,
@@ -272,8 +284,10 @@ class ContextBuilder:
     ) -> ContextBlock:
         """Index sources and assemble a ContextBlock from plain card data.
 
-        This method performs file and SQLite work and is intended to run in
-        the request worker, not on Anki's GUI thread.
+        Retrieval is scoped to the resolved source paths: the card's own
+        linked files/directories when present, else the nearest mapped deck
+        folder. This method performs file and SQLite work and is intended to
+        run in the request worker, not on Anki's GUI thread.
         """
         excerpts: List[SourceExcerpt] = []
         if self.source_index is not None and snapshot.source_paths:
@@ -281,11 +295,7 @@ class ContextBuilder:
             retrieval_query = question_text or snapshot.card_front
             excerpts = self.source_index.search(
                 retrieval_query,
-                files=[
-                    os.path.basename(p)
-                    for p in snapshot.source_paths
-                    if os.path.isfile(p)
-                ],
+                paths=snapshot.source_paths,
                 max_tokens=getattr(self.config, "max_source_tokens", 6000),
             )
 

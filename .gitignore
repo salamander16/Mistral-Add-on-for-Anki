@@ -7,6 +7,7 @@ secrets.json
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.venv/
 
 # Anki runtime artifacts and vendored wheels (local only, never commit)
 mistral_tutor/meta.json

@@ -1,16 +1,16 @@
-"""SQLite persistence for Mistral Tutor (design doc section 2.5 / R1, R3, R4).
+"""SQLite persistence for Mistral Tutor.
 
 Three store classes with different keys and lifecycles, plus their data
-records, matching the class diagram:
+records:
 
-- ChatHistoryStorage: per-card chat history, keyed by card ID (R1).
-- ExplainStorage:    stored Explain outputs, keyed by card ID + side (R3).
-- SourceCache:       chunked source text, keyed by file hash (R4).
+- ChatHistoryStorage: per-card chat history, keyed by card ID.
+- ExplainStorage:    stored Explain outputs, keyed by card ID + side.
+- SourceCache:       chunked source text, keyed by file hash.
 
 This module is deliberately free of Anki imports so it can be unit-tested
 outside Anki. All stores take the database path in their constructor; the
-entry point points them at one shared database file inside the add-on
-folder.
+entry point points them at one shared database file inside the Anki
+profile folder (so add-on updates never wipe user data).
 """
 
 from __future__ import annotations
@@ -18,9 +18,10 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chat_history (
@@ -63,14 +64,44 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _connect(db_path: str) -> sqlite3.Connection:
+# Paths whose schema has already been applied this session. Re-running the
+# DDL on every operation is wasted work; it is only needed on the first
+# connection to a database (or when the file was removed underneath us).
+_schema_initialized: set = set()
+
+
+@contextmanager
+def _connect(db_path: str) -> Iterator[sqlite3.Connection]:
+    """Open a connection to ``db_path`` and yield it inside a transaction.
+
+    Unlike ``with sqlite3.connect(...)`` — which only commits/rolls back but
+    never closes, leaking connections until garbage collection (visible as
+    ``ResourceWarning: unclosed database``) — this context manager commits on
+    success, rolls back on error, and always closes the connection.
+
+    The schema is applied only on the first connection to a given path (and
+    re-applied if the database file disappeared), so steady-state operations
+    skip the DDL entirely. Connections are still opened per operation, which
+    keeps the stores safe to call from both the GUI and the worker thread
+    (a shared connection would violate sqlite3's same-thread rule).
+    """
+    needs_schema = db_path not in _schema_initialized or not os.path.exists(db_path)
     conn = sqlite3.connect(db_path)
-    conn.executescript(SCHEMA)
-    return conn
+    try:
+        if needs_schema:
+            conn.executescript(SCHEMA)
+            _schema_initialized.add(db_path)
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def sha256_file(path: str) -> str:
-    """Content hash of a file; used as the source-cache key (R4)."""
+    """Content hash of a file; used as the source-cache key."""
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(65536), b""):
@@ -88,7 +119,7 @@ class ChatMessage:
 
 @dataclass
 class StoredExplanation:
-    """A stored Explain output for one card and side (R3)."""
+    """A stored Explain output for one card and side."""
 
     card_id: int
     side: str
@@ -98,15 +129,21 @@ class StoredExplanation:
 
 @dataclass
 class CachedChunk:
-    """A chunk of source text as stored in the cache (no retrieval score)."""
+    """A chunk of source text as stored in the cache (no retrieval score).
+
+    ``path`` is the absolute path of the file the chunk came from; it is
+    attached on read (via the source_files table) so retrieval can be
+    scoped to a deck's folder. Empty for chunks that were never stored.
+    """
 
     file_name: str
     section: str
     text: str
+    path: str = ""
 
 
 class ChatHistoryStorage:
-    """Per-card conversation persistence, keyed by card ID (R1).
+    """Per-card conversation persistence, keyed by card ID.
 
     Reversed and cloze variants of the same note have different card IDs,
     so they keep separate conversations.
@@ -120,7 +157,7 @@ class ChatHistoryStorage:
 
         ``max_turns`` bounds the replayed history: one turn is one exchange
         (a user message plus its assistant reply), so at most
-        ``max_turns * 2`` messages are returned (design doc section 5).
+        ``max_turns * 2`` messages are returned.
         ``max_turns <= 0`` returns an empty history.
         """
         if max_turns <= 0:
@@ -146,13 +183,13 @@ class ChatHistoryStorage:
             )
 
     def clear(self, card_id: int) -> None:
-        """Clear only the chat conversation; never touches explanations (R3)."""
+        """Clear only the chat conversation; never touches explanations."""
         with _connect(self.db_path) as conn:
             conn.execute("DELETE FROM chat_history WHERE card_id = ?", (card_id,))
 
 
 class ExplainStorage:
-    """Stored Explain outputs, keyed by card ID + side (R3, section 9.5).
+    """Stored Explain outputs, keyed by card ID + side.
 
     An explanation is generated once via the API and then served from here
     on every later press, without any API call. A ``put`` for an existing
@@ -187,7 +224,7 @@ class ExplainStorage:
 
 
 class SourceCache:
-    """Chunked source text keyed by file content hash (R4).
+    """Chunked source text keyed by file content hash.
 
     Re-indexing only happens when a file changes: a changed file produces a
     different hash, and ``is_stale`` detects that by re-hashing the file at
@@ -200,11 +237,14 @@ class SourceCache:
     def get(self, file_hash: str) -> List[CachedChunk]:
         with _connect(self.db_path) as conn:
             rows = conn.execute(
-                "SELECT file_name, section, text FROM source_chunks"
-                " WHERE file_hash = ? ORDER BY chunk_index",
+                "SELECT c.file_name, c.section, c.text, f.path FROM source_chunks c"
+                " JOIN source_files f ON c.file_hash = f.file_hash"
+                " WHERE c.file_hash = ? ORDER BY c.chunk_index",
                 (file_hash,),
             ).fetchall()
-        return [CachedChunk(file_name=r[0], section=r[1], text=r[2]) for r in rows]
+        return [
+            CachedChunk(file_name=r[0], section=r[1], text=r[2], path=r[3]) for r in rows
+        ]
 
     def put(self, file_hash: str, path: str, chunks: List[CachedChunk]) -> None:
         """Store the chunks of one file. Replaces any previous entry for the
@@ -251,10 +291,14 @@ class SourceCache:
         return [(row[0], row[1]) for row in rows]
 
     def all_chunks(self) -> List[CachedChunk]:
-        """All cached chunks across all files (used by retrieval)."""
+        """All cached chunks across all files, with their source paths
+        (used by retrieval, which can scope results to one folder)."""
         with _connect(self.db_path) as conn:
             rows = conn.execute(
-                "SELECT file_name, section, text FROM source_chunks"
-                " ORDER BY file_hash, chunk_index"
+                "SELECT c.file_name, c.section, c.text, f.path FROM source_chunks c"
+                " JOIN source_files f ON c.file_hash = f.file_hash"
+                " ORDER BY c.file_hash, c.chunk_index"
             ).fetchall()
-        return [CachedChunk(file_name=r[0], section=r[1], text=r[2]) for r in rows]
+        return [
+            CachedChunk(file_name=r[0], section=r[1], text=r[2], path=r[3]) for r in rows
+        ]

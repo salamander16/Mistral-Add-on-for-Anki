@@ -1,10 +1,11 @@
-"""Add-on configuration and settings dialog (design doc section 5).
+"""Add-on configuration and settings dialog.
 
-API key resolution order (section 5, resolved decisions section 9.1):
+API key resolution order:
 1. OS keychain via the Python ``keyring`` package (where the settings
    dialog saves it),
 2. the ``MISTRAL_API_KEY`` environment variable (fallback),
-3. a gitignored ``secrets.json`` next to the add-on, chmod 600 (last resort).
+3. a gitignored ``secrets.json`` in the Anki profile folder, chmod 600
+   on POSIX (last resort).
 
 The key is never stored in the add-on config, never written to the
 repository, never logged, and never displayed in the dialog. ``Config`` is
@@ -19,7 +20,7 @@ import json
 import os
 import stat
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional
 
 KEYRING_SERVICE = "mistral-tutor"
 KEYRING_USERNAME = "api_key"
@@ -29,16 +30,16 @@ SECRETS_FILENAME = "secrets.json"
 DEFAULT_CONFIG: Dict[str, object] = {
     "model": "mistral-small-latest",
     "temperature": 0.3,
-    "deck_sources": {
-        "Machine Learning": "~/Documents/courses/machine-learning/",
-        "Secure Software*": "~/Documents/courses/secure-software/",
-    },
+    # Empty by default: each user maps their own decks to their own folders.
+    "deck_sources": {},
     "note_source_field": "Sources",
     "max_source_tokens": 6000,
     "max_history_turns": 6,
     "toggle_shortcut": "Ctrl+Shift+M",
     "explain_shortcut": "Ctrl+Shift+E",
     "send_card_on_grade_help": True,
+    # Empty means "use the built-in generic system prompt" (api.SYSTEM_PROMPT).
+    "system_prompt": "",
 }
 
 
@@ -93,7 +94,7 @@ class _LazyKeyring:
 
 
 class Config:
-    """Add-on config, mirroring the JSON of design doc section 5 one-to-one."""
+    """Add-on config, mirroring the shipped config.json one-to-one."""
 
     def __init__(
         self,
@@ -116,8 +117,12 @@ class Config:
         self.toggle_shortcut = str(merged["toggle_shortcut"])
         self.explain_shortcut = str(merged["explain_shortcut"])
         self.send_card_on_grade_help = bool(merged["send_card_on_grade_help"])
+        self.system_prompt = str(merged["system_prompt"] or "")
 
         self._keyring = keyring_backend if keyring_backend is not None else _LazyKeyring()
+        # Default keeps standalone/test use self-contained; inside Anki the
+        # entry point passes the profile folder explicitly (add-on updates
+        # must never wipe the stored key).
         self._secrets_path = secrets_path or os.path.join(
             os.path.dirname(os.path.abspath(__file__)), SECRETS_FILENAME
         )
@@ -138,6 +143,7 @@ class Config:
             "toggle_shortcut": self.toggle_shortcut,
             "explain_shortcut": self.explain_shortcut,
             "send_card_on_grade_help": self.send_card_on_grade_help,
+            "system_prompt": self.system_prompt,
         }
 
     def update(self, values: Dict[str, object]) -> None:
@@ -148,10 +154,10 @@ class Config:
                        secrets_path=self._secrets_path, environ=self._environ)
         self.__dict__.update(fresh.__dict__)
 
-    # -- API key (section 5) --------------------------------------------------
+    # -- API key ----------------------------------------------------------------
 
     def resolve_api_key(self) -> Optional[ApiKeySource]:
-        """Resolve the API key in the spec's order: keychain, environment,
+        """Resolve the API key in order: keychain, environment,
         secrets.json. Returns None when no key is found anywhere."""
         try:
             key = self._keyring.get_password(KEYRING_SERVICE, KEYRING_USERNAME)
@@ -220,32 +226,46 @@ class Config:
     def _write_secrets_file(self, key: str) -> None:
         with open(self._secrets_path, "w", encoding="utf-8") as handle:
             json.dump({"mistral_api_key": key}, handle)
-        os.chmod(self._secrets_path, stat.S_IRUSR | stat.S_IWUSR)  # chmod 600
+        if os.name == "posix":
+            # chmod 600 (owner read/write only). Windows has no POSIX mode
+            # bits — access there is governed by ACLs — so there is nothing
+            # meaningful to set and os.chmod would only toggle read-only.
+            os.chmod(self._secrets_path, stat.S_IRUSR | stat.S_IWUSR)
 
-    # -- deck folder mapping (R4) ---------------------------------------------
+    # -- deck folder mapping ----------------------------------------------------
 
     def resolve_deck_folder(self, deck_path: str) -> Optional[str]:
         """Map a deck path to its course-material folder.
 
-        Matches, in config order: exact deck path, deck path prefix
-        (``"Machine Learning"`` matches ``"Machine Learning::Week 3"``),
-        and fnmatch wildcards (``"Secure Software*"``) against the full path
-        and the top-level deck name. Returns the expanded folder, or None.
+        Walks up the deck hierarchy from the card's own deck, so the
+        nearest mapped ancestor wins: with mappings for both ``"Biology"``
+        and ``"Biology::Week 3"``, a card in ``"Biology::Week 3::Neurons"``
+        uses the Week 3 folder, while a card in ``"Biology::Week 1"`` falls
+        back to the Biology folder. At each level an exact deck-name match
+        is tried first, then fnmatch wildcards (``"History*"``) against that
+        level's name (the legacy mechanism, still supported). Returns the
+        expanded folder, or None when no ancestor is mapped.
         """
         if not deck_path:
             return None
-        top_level = deck_path.split("::")[0].strip()
-        for pattern, folder in self.deck_sources.items():
-            pattern = pattern.strip()
-            if not pattern:
-                continue
-            if (
-                deck_path == pattern
-                or deck_path.startswith(pattern + "::")
-                or fnmatch.fnmatch(deck_path, pattern)
-                or fnmatch.fnmatch(top_level, pattern)
-            ):
-                return os.path.normpath(os.path.expanduser(str(folder)))
+        patterns = [
+            (pattern.strip(), folder)
+            for pattern, folder in self.deck_sources.items()
+            if pattern.strip()
+        ]
+        current = deck_path.strip()
+        while current:
+            # Exact deck-name match wins at each level.
+            for pattern, folder in patterns:
+                if current == pattern:
+                    return os.path.normpath(os.path.expanduser(str(folder)))
+            # Then wildcards at this level.
+            for pattern, folder in patterns:
+                if fnmatch.fnmatch(current, pattern):
+                    return os.path.normpath(os.path.expanduser(str(folder)))
+            if "::" not in current:
+                break
+            current = current.rsplit("::", 1)[0].strip()
         return None
 
 
@@ -255,11 +275,16 @@ class Config:
 
 try:
     from aqt.qt import (
+        QComboBox,
         QDialog,
         QDialogButtonBox,
         QDoubleSpinBox,
+        QFileDialog,
         QFormLayout,
+        QHBoxLayout,
         QLineEdit,
+        QListWidget,
+        QListWidgetItem,
         QPlainTextEdit,
         QPushButton,
         QSpinBox,
@@ -274,8 +299,67 @@ except ImportError:  # pragma: no cover - outside Anki
 
 if QT_AVAILABLE:
 
+    class _DeckSourceDialog(QDialog):
+        """Pick a deck and a source folder on disk (one deck_sources entry).
+
+        The deck combo is editable and pre-filled with the collection's deck
+        names, so both existing decks and new deck paths work; the folder is
+        chosen with the OS folder picker.
+        """
+
+        def __init__(self, mw, parent=None):
+            super().__init__(parent)
+            self.mw = mw
+            self.setWindowTitle("Add deck source directory")
+            layout = QVBoxLayout(self)
+            form = QFormLayout()
+
+            self.deck_combo = QComboBox()
+            self.deck_combo.setEditable(True)
+            for name in self._deck_names():
+                self.deck_combo.addItem(name)
+            form.addRow("Deck", self.deck_combo)
+
+            self.folder_edit = QLineEdit()
+            self.folder_edit.setPlaceholderText("Folder on disk with course material")
+            browse_button = QPushButton("Browse…")
+            browse_button.clicked.connect(self._on_browse)
+            folder_row = QHBoxLayout()
+            folder_row.addWidget(self.folder_edit)
+            folder_row.addWidget(browse_button)
+            form.addRow("Source folder", folder_row)
+
+            layout.addLayout(form)
+            buttons = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok
+                | QDialogButtonBox.StandardButton.Cancel
+            )
+            buttons.accepted.connect(self.accept)
+            buttons.rejected.connect(self.reject)
+            layout.addWidget(buttons)
+
+        def _deck_names(self) -> List[str]:
+            try:
+                return list(self.mw.col.decks.all_names())
+            except Exception:
+                return []
+
+        def _on_browse(self) -> None:
+            folder = QFileDialog.getExistingDirectory(
+                self, "Choose source folder", self.folder_edit.text()
+            )
+            if folder:
+                self.folder_edit.setText(folder)
+
+        def deck_path(self) -> str:
+            return self.deck_combo.currentText().strip()
+
+        def folder_path(self) -> str:
+            return self.folder_edit.text().strip()
+
+
     class SettingsDialog(QDialog):
-        """Settings editor with masked API-key entry (design doc section 5).
+        """Settings editor with masked API-key entry.
 
         The key is entered once via a masked input and saved to the OS
         keychain; afterwards the dialog only reports *whether* a key was
@@ -303,10 +387,26 @@ if QT_AVAILABLE:
             self.temperature_spin.setValue(self.config.temperature)
             form.addRow("Temperature", self.temperature_spin)
 
+            # Deck sources: an easy list UI (add/remove per deck) plus the
+            # JSON text as the advanced editor. The JSON text is the source
+            # of truth on save; the list buttons rewrite it.
             self.deck_sources_edit = QPlainTextEdit(
                 json.dumps(self.config.deck_sources, indent=2)
             )
-            form.addRow("Deck sources (JSON)", self.deck_sources_edit)
+            self.deck_list = QListWidget()
+            self._refresh_deck_list()
+            form.addRow("Deck sources", self.deck_list)
+
+            deck_buttons = QHBoxLayout()
+            self.add_deck_button = QPushButton("Add source directory…")
+            self.add_deck_button.clicked.connect(self._on_add_deck_source)
+            self.remove_deck_button = QPushButton("Remove selected")
+            self.remove_deck_button.clicked.connect(self._on_remove_deck_source)
+            deck_buttons.addWidget(self.add_deck_button)
+            deck_buttons.addWidget(self.remove_deck_button)
+            form.addRow("", deck_buttons)
+
+            form.addRow("Advanced: deck sources (JSON)", self.deck_sources_edit)
 
             self.note_field_edit = QLineEdit(self.config.note_source_field)
             form.addRow("Note source field", self.note_field_edit)
@@ -326,6 +426,12 @@ if QT_AVAILABLE:
 
             self.explain_shortcut_edit = QLineEdit(self.config.explain_shortcut)
             form.addRow("Explain shortcut", self.explain_shortcut_edit)
+
+            self.system_prompt_edit = QPlainTextEdit(self.config.system_prompt)
+            self.system_prompt_edit.setPlaceholderText(
+                "Optional: override the built-in system prompt (empty = default)"
+            )
+            form.addRow("System prompt (optional)", self.system_prompt_edit)
 
             layout.addLayout(form)
 
@@ -351,6 +457,46 @@ if QT_AVAILABLE:
             buttons.accepted.connect(self._on_accept)
             buttons.rejected.connect(self.reject)
             layout.addWidget(buttons)
+
+        def _deck_mapping_from_json(self) -> Dict[str, str]:
+            """Current mappings as a dict, parsed from the JSON text box.
+
+            Falls back to the loaded config when the text is not valid JSON
+            (the save handler validates and reports that case)."""
+            try:
+                data = json.loads(self.deck_sources_edit.toPlainText() or "{}")
+                if isinstance(data, dict):
+                    return {str(k): str(v) for k, v in data.items()}
+            except ValueError:
+                pass
+            return dict(self.config.deck_sources)
+
+        def _refresh_deck_list(self) -> None:
+            """Rebuild the deck list from the current JSON mappings."""
+            self.deck_list.clear()
+            for deck, folder in self._deck_mapping_from_json().items():
+                QListWidgetItem(f"{deck}  →  {folder}", self.deck_list)
+
+        def _on_add_deck_source(self) -> None:
+            dialog = _DeckSourceDialog(self.mw, self)
+            if not dialog.exec():
+                return
+            deck, folder = dialog.deck_path(), dialog.folder_path()
+            if not deck or not folder:
+                return
+            mapping = self._deck_mapping_from_json()
+            mapping[deck] = folder
+            self.deck_sources_edit.setPlainText(json.dumps(mapping, indent=2))
+            self._refresh_deck_list()
+
+        def _on_remove_deck_source(self) -> None:
+            row = self.deck_list.currentRow()
+            mapping = self._deck_mapping_from_json()
+            if row < 0 or row >= len(mapping):
+                return
+            del mapping[list(mapping.keys())[row]]
+            self.deck_sources_edit.setPlainText(json.dumps(mapping, indent=2))
+            self._refresh_deck_list()
 
         def _on_save_key_clicked(self) -> None:
             key = self.api_key_edit.text()
@@ -380,12 +526,13 @@ if QT_AVAILABLE:
                 "max_history_turns": self.max_history_turns_spin.value(),
                 "toggle_shortcut": self.toggle_shortcut_edit.text().strip(),
                 "explain_shortcut": self.explain_shortcut_edit.text().strip(),
+                "system_prompt": self.system_prompt_edit.toPlainText().strip(),
             }
             self.config.update(values)
             self._on_save(self.config.to_dict())
             self.accept()
 
-        def show(self) -> None:  # noqa: D102 - spec-named method
+        def show(self) -> None:  # noqa: D102
             self.key_status_label.setText(self.config.api_key_status())
             super().show()
 

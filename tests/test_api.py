@@ -46,7 +46,7 @@ def make_worker(make_config, http_post, sleep=None, environ=None, max_retries=5)
 
 
 # ---------------------------------------------------------------------------
-# Message assembly (section 4 / section 7)
+# Message assembly
 # ---------------------------------------------------------------------------
 
 
@@ -77,6 +77,46 @@ def test_system_prompt_contains_core_rules():
     assert "Protect active recall" in SYSTEM_PROMPT
     assert "Never reveal or closely paraphrase the answer" in SYSTEM_PROMPT
     assert "SOURCE EXCERPTS" in SYSTEM_PROMPT
+
+
+def test_system_prompt_has_no_personal_data():
+    """The shipped default prompt must stay generic (public repo)."""
+    for marker in ("Sander", "Leuven", "Dutch", "w03-backprop", "Machine Learning"):
+        assert marker not in SYSTEM_PROMPT
+
+
+def test_worker_uses_configured_system_prompt_when_set(make_config):
+    captured = {}
+
+    def fake_post(url, headers, payload, timeout=60):
+        captured["payload"] = payload
+        return HttpResponse(200, [sse_line("ok"), b"data: [DONE]"])
+
+    config = make_config(
+        values={"system_prompt": "Custom tutor prompt"},
+        environ={"MISTRAL_API_KEY": FAKE_KEY},
+    )
+    worker = MistralWorker(config, http_post=fake_post, sleep=lambda s: None)
+    worker.start_request("CTX", [], "q")
+
+    assert captured["payload"]["messages"][0]["content"] == "Custom tutor prompt"
+
+
+def test_worker_explicit_prompt_param_beats_config(make_config):
+    captured = {}
+
+    def fake_post(url, headers, payload, timeout=60):
+        captured["payload"] = payload
+        return HttpResponse(200, [sse_line("ok"), b"data: [DONE]"])
+
+    config = make_config(
+        values={"system_prompt": "Configured prompt"},
+        environ={"MISTRAL_API_KEY": FAKE_KEY},
+    )
+    worker = MistralWorker(config, http_post=fake_post, sleep=lambda s: None)
+    worker.start_request("CTX", [], "q", system_prompt="Explicit prompt")
+
+    assert captured["payload"]["messages"][0]["content"] == "Explicit prompt"
 
 
 # ---------------------------------------------------------------------------
@@ -450,3 +490,30 @@ def test_worker_streaming_error_is_redacted(make_config):
     assert FAKE_KEY not in message
     assert "***redacted***" in message
     assert worker.requestFinished.emissions == []
+
+
+# ---------------------------------------------------------------------------
+# Coverage addition: cancellation after the stream loop (api.py:445)
+# ---------------------------------------------------------------------------
+
+
+def test_worker_cancel_on_last_chunk_skips_request_finished(make_config):
+    """A tokenReceived slot that cancels on the final chunk: the [DONE] line
+    then ends the stream loop normally, so it is the post-loop cancelled
+    check (not the in-loop one) that must suppress requestFinished."""
+    if api_module.QT_AVAILABLE:
+        pytest.skip("requires the synchronous stub signals outside Anki")
+
+    def fake_post(url, headers, payload, timeout=60):
+        return HttpResponse(200, [sse_line("only chunk"), b"data: [DONE]"])
+
+    worker = make_worker(make_config, fake_post)
+    worker.tokenReceived.connect(lambda text: worker.cancel())
+    worker.start_request("CTX", [], "q")
+
+    # The final chunk was still delivered...
+    emitted = [args[0] for args in worker.tokenReceived.emissions]
+    assert emitted == ["only chunk"]
+    # ...but the finish signal never fires and no error is reported.
+    assert worker.requestFinished.emissions == []
+    assert worker.errorOccurred.emissions == []

@@ -13,7 +13,7 @@ from mistral_tutor.storage import (
 
 
 # ---------------------------------------------------------------------------
-# ChatHistoryStorage (R1)
+# ChatHistoryStorage
 # ---------------------------------------------------------------------------
 
 
@@ -66,7 +66,7 @@ def test_chat_clear_only_clears_that_card(db_path):
 
 
 # ---------------------------------------------------------------------------
-# ExplainStorage (R3)
+# ExplainStorage
 # ---------------------------------------------------------------------------
 
 
@@ -105,7 +105,7 @@ def test_explain_put_overwrites_for_regenerate(db_path):
 
 
 def test_explain_survives_chat_clear(db_path):
-    """R3: the Clear button only clears the chat, never explanations."""
+    """The Clear button only clears the chat, never explanations."""
     history = ChatHistoryStorage(db_path)
     explains = ExplainStorage(db_path)
     history.append(1, ChatMessage("user", "hi"))
@@ -118,7 +118,7 @@ def test_explain_survives_chat_clear(db_path):
 
 
 # ---------------------------------------------------------------------------
-# SourceCache (R4)
+# SourceCache
 # ---------------------------------------------------------------------------
 
 
@@ -139,6 +139,8 @@ def test_source_cache_put_get_roundtrip(db_path, tmp_path):
         ("course.md", "main", "hello world"),
         ("course.md", "section 2", "more text"),
     ]
+    # Chunks carry their source path so retrieval can scope to a folder.
+    assert {c.path for c in loaded} == {os.path.abspath(str(source))}
     assert cache.get("nonexistent-hash") == []
     assert (os.path.abspath(str(source)), file_hash) in cache.indexed_files()
 
@@ -180,6 +182,10 @@ def test_source_cache_all_chunks(db_path, tmp_path):
     all_chunks = cache.all_chunks()
     assert len(all_chunks) == 2
     assert {c.file_name for c in all_chunks} == {"a.md", "b.md"}
+    assert {c.path for c in all_chunks} == {
+        os.path.abspath(str(tmp_path / "a.md")),
+        os.path.abspath(str(tmp_path / "b.md")),
+    }
 
 
 def test_source_cache_is_stale_on_read_error(db_path, tmp_path, monkeypatch):
@@ -194,3 +200,73 @@ def test_source_cache_is_stale_on_read_error(db_path, tmp_path, monkeypatch):
 
     monkeypatch.setattr("mistral_tutor.storage.sha256_file", raise_oserror)
     assert cache.is_stale(file_hash) is True
+
+
+# ---------------------------------------------------------------------------
+# _connect: transaction handling (commit on success, rollback + close on error)
+# ---------------------------------------------------------------------------
+
+
+def test_connect_commits_on_success(db_path):
+    import sqlite3
+
+    from mistral_tutor import storage
+
+    with storage._connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO chat_history (card_id, role, content, created_at)"
+            " VALUES (1, 'user', 'persisted', 't')"
+        )
+    # Committed: visible from a fresh connection.
+    with storage._connect(db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM chat_history").fetchone()[0]
+    assert count == 1
+
+
+def test_connect_rolls_back_and_reraises_on_error(db_path):
+    import sqlite3
+
+    import pytest
+
+    from mistral_tutor import storage
+
+    with pytest.raises(sqlite3.IntegrityError):
+        with storage._connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO chat_history (card_id, role, content, created_at)"
+                " VALUES (1, 'user', 'first', 't')"
+            )
+            # content is NOT NULL: this violates the constraint mid-transaction.
+            conn.execute(
+                "INSERT INTO chat_history (card_id, role, content, created_at)"
+                " VALUES (1, 'user', NULL, 't')"
+            )
+
+    # Rolled back: neither insert persisted.
+    with storage._connect(db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM chat_history").fetchone()[0]
+    assert count == 0
+
+
+def test_connect_reapplies_schema_if_database_file_removed(db_path):
+    import os
+
+    from mistral_tutor import storage
+
+    with storage._connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO chat_history (card_id, role, content, created_at)"
+            " VALUES (1, 'user', 'x', 't')"
+        )
+    # Simulate the database file being deleted underneath the add-on: the next
+    # connection must re-apply the schema rather than fail on a missing table.
+    os.remove(db_path)
+    storage._schema_initialized.discard(db_path)
+    with storage._connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO chat_history (card_id, role, content, created_at)"
+            " VALUES (2, 'user', 'y', 't')"
+        )
+    with storage._connect(db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM chat_history").fetchone()[0]
+    assert count == 1

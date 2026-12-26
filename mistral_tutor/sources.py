@@ -1,22 +1,25 @@
-"""Source index: extract, chunk, cache and retrieve text from course files
-(design doc section 2.3 / R4).
+"""Source index: extract, chunk, cache and retrieve text from course files.
 
-Supported formats: PDF (pypdf), PowerPoint (python-pptx), Word
-(python-docx), Markdown and plain text. The heavy libraries are imported
-lazily inside each extractor so this module imports fine without them
-(Anki vendors the wheels in ``vendor/``; tests run without them).
+Supported formats: PDF (pypdf, pure Python), PowerPoint and Word (stdlib
+OOXML parsing — no third-party dependency), Markdown and plain text.
+pypdf is imported lazily inside the PDF extractor so this module imports
+fine without it (Anki vendors the wheel in ``vendor/``; tests run without
+it). Word/PowerPoint need no vendored wheels at all, which keeps the
+add-on working on every operating system.
 
 Image-only files (scanned PDFs, photo slides) yield no text and are
-skipped in v1 (OCR is deferred, design doc section 8.9).
+skipped in v1 (OCR is deferred).
 
 Retrieval is phase 1: cheap offline keyword-overlap scoring. Semantic
-retrieval via Mistral embeddings is a phase-2 option (R4).
+retrieval via Mistral embeddings is a phase-2 option.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple, Type
@@ -55,7 +58,7 @@ def estimate_tokens(text: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# File extractors (FileExtractor hierarchy from the class diagram)
+# File extractors (FileExtractor hierarchy)
 # ---------------------------------------------------------------------------
 
 
@@ -115,7 +118,7 @@ class PlainTextExtractor(FileExtractor):
 
 class PdfExtractor(FileExtractor):
     """Text-based PDFs via pypdf. One section per page ("p. N").
-    Image-only pages yield no text and are skipped by the indexer (R4)."""
+    Image-only pages yield no text and are skipped by the indexer."""
 
     extensions = (".pdf",)
 
@@ -141,65 +144,158 @@ class PdfExtractor(FileExtractor):
         return "\n\n".join(text for _, text in self.extract_sections(path))
 
 
+# OOXML namespaces (Word/PowerPoint files are ZIP archives of XML, so the
+# standard library parses them on any OS without third-party wheels).
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_P_NS = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+_A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+_PPTX_SLIDE_RE = re.compile(r"ppt/slides/slide(\d+)\.xml$")
+
+
+def _pptx_slide_paths(archive: zipfile.ZipFile) -> List[str]:
+    """Slide part names in presentation order.
+
+    The order comes from ppt/presentation.xml + its relationships (the
+    filename number is not authoritative); falls back to numeric filename
+    order when the presentation parts are missing."""
+    names = [n for n in archive.namelist() if _PPTX_SLIDE_RE.match(n)]
+    by_number = sorted(names, key=lambda n: int(_PPTX_SLIDE_RE.match(n).group(1)))
+    try:
+        with archive.open("ppt/presentation.xml") as handle:
+            pres_root = ET.parse(handle).getroot()
+        with archive.open("ppt/_rels/presentation.xml.rels") as handle:
+            rels_root = ET.parse(handle).getroot()
+    except KeyError:
+        return by_number
+    targets: Dict[str, str] = {}
+    for rel in rels_root.findall(f"{_PKG_REL_NS}Relationship"):
+        target = (rel.get("Target") or "").lstrip("/")
+        if target and not target.startswith("ppt/"):
+            target = "ppt/" + target
+        targets[rel.get("Id") or ""] = target
+    ordered: List[str] = []
+    for sld_id in pres_root.iter(f"{_P_NS}sldId"):
+        target = targets.get(sld_id.get(f"{_R_NS}id") or "")
+        if target in names:
+            ordered.append(target)
+    ordered.extend(n for n in by_number if n not in ordered)
+    return ordered
+
+
+def _pptx_slide_text(archive: zipfile.ZipFile, slide_path: str) -> str:
+    """All shape text of one slide: paragraphs joined by newlines, shapes
+    joined by newlines (mirrors python-pptx text_frame.text)."""
+    with archive.open(slide_path) as handle:
+        root = ET.parse(handle).getroot()
+    sp_tree = root.find(f"{_P_NS}cSld/{_P_NS}spTree")
+    if sp_tree is None:
+        return ""
+    texts: List[str] = []
+    for shape in sp_tree.findall(f"{_P_NS}sp"):
+        tx_body = shape.find(f"{_P_NS}txBody")
+        if tx_body is None:
+            continue
+        paragraphs = [
+            "".join(t.text or "" for t in para.iter(f"{_A_NS}t"))
+            for para in tx_body.findall(f"{_A_NS}p")
+        ]
+        texts.append("\n".join(paragraphs))
+    return "\n".join(t for t in texts if t and t.strip()).strip()
+
+
 class PptxExtractor(FileExtractor):
-    """PowerPoint via python-pptx. One section per slide ("slide N")."""
+    """PowerPoint via stdlib OOXML parsing (zipfile + ElementTree): no
+    third-party dependency, so it works on every operating system with
+    Anki's bundled Python alone. One section per slide ("slide N"), in
+    presentation order; text-less slides are skipped but keep their number."""
 
     extensions = (".pptx",)
 
     def extract_sections(self, path: str) -> List[Tuple[str, str]]:
-        try:
-            from pptx import Presentation
-        except ImportError as exc:  # pragma: no cover - depends on env
-            raise ExtractorUnavailable(
-                "python-pptx is not installed; vendor it in mistral_tutor/vendor/"
-            ) from exc
-        presentation = Presentation(path)
-        sections = []
-        for index, slide in enumerate(presentation.slides, start=1):
-            texts = []
-            for shape in slide.shapes:
-                if shape.has_text_frame:
-                    texts.append(shape.text_frame.text)
-            body = "\n".join(t for t in texts if t and t.strip()).strip()
-            if body:
-                sections.append((f"slide {index}", body))
+        sections: List[Tuple[str, str]] = []
+        with zipfile.ZipFile(path) as archive:
+            for index, slide_path in enumerate(_pptx_slide_paths(archive), start=1):
+                text = _pptx_slide_text(archive, slide_path)
+                if text:
+                    sections.append((f"slide {index}", text))
         return sections
 
     def extract_text(self, path: str) -> str:
         return "\n\n".join(text for _, text in self.extract_sections(path))
 
 
+def _docx_heading_names(archive: zipfile.ZipFile) -> Dict[str, str]:
+    """Map styleId -> style name from word/styles.xml.
+
+    Resolving names (not raw styleIds) keeps heading detection working for
+    localized Word versions, whose styleIds can be translated while the
+    built-in name stays "heading N"."""
+    try:
+        with archive.open("word/styles.xml") as handle:
+            root = ET.parse(handle).getroot()
+    except KeyError:
+        return {}
+    names: Dict[str, str] = {}
+    for style in root.findall(f"{_W_NS}style"):
+        style_id = style.get(f"{_W_NS}styleId") or ""
+        name_el = style.find(f"{_W_NS}name")
+        if style_id and name_el is not None:
+            names[style_id] = name_el.get(f"{_W_NS}val") or ""
+    return names
+
+
+def _docx_paragraphs(archive: zipfile.ZipFile) -> List[Tuple[str, str]]:
+    """(styleId, text) for each top-level body paragraph, like
+    python-docx's document.paragraphs (table text is not included)."""
+    with archive.open("word/document.xml") as handle:
+        root = ET.parse(handle).getroot()
+    body = root.find(f"{_W_NS}body")
+    if body is None:
+        return []
+    paragraphs: List[Tuple[str, str]] = []
+    for para in body.findall(f"{_W_NS}p"):
+        style_id = ""
+        ppr = para.find(f"{_W_NS}pPr")
+        if ppr is not None:
+            pstyle = ppr.find(f"{_W_NS}pStyle")
+            if pstyle is not None:
+                style_id = pstyle.get(f"{_W_NS}val") or ""
+        text = "".join(t.text or "" for t in para.iter(f"{_W_NS}t"))
+        paragraphs.append((style_id, text))
+    return paragraphs
+
+
 class DocxExtractor(FileExtractor):
-    """Word documents via python-docx. Sections follow Heading styles."""
+    """Word documents via stdlib OOXML parsing (zipfile + ElementTree): no
+    third-party dependency, so it works on every operating system. Sections
+    follow Heading styles (names resolved via styles.xml)."""
 
     extensions = (".docx",)
 
     def extract_sections(self, path: str) -> List[Tuple[str, str]]:
-        try:
-            from docx import Document
-        except ImportError as exc:  # pragma: no cover - depends on env
-            raise ExtractorUnavailable(
-                "python-docx is not installed; vendor it in mistral_tutor/vendor/"
-            ) from exc
-        document = Document(path)
-        sections: List[Tuple[str, str]] = []
-        current_title = "main"
-        current_lines: List[str] = []
+        with zipfile.ZipFile(path) as archive:
+            heading_names = _docx_heading_names(archive)
+            sections: List[Tuple[str, str]] = []
+            current_title = "main"
+            current_lines: List[str] = []
 
-        def flush() -> None:
-            body = "\n".join(current_lines).strip()
-            if body:
-                sections.append((current_title, body))
+            def flush() -> None:
+                body = "\n".join(current_lines).strip()
+                if body:
+                    sections.append((current_title, body))
 
-        for paragraph in document.paragraphs:
-            style = (paragraph.style.name or "") if paragraph.style is not None else ""
-            if style.lower().startswith("heading"):
-                flush()
-                current_title = paragraph.text.strip() or "main"
-                current_lines = []
-            else:
-                current_lines.append(paragraph.text)
-        flush()
+            for style_id, text in _docx_paragraphs(archive):
+                style_name = heading_names.get(style_id, style_id)
+                if style_name.lower().startswith("heading"):
+                    flush()
+                    current_title = text.strip() or "main"
+                    current_lines = []
+                else:
+                    current_lines.append(text)
+            flush()
         return sections
 
     def extract_text(self, path: str) -> str:
@@ -222,7 +318,7 @@ def extractor_for(path: str) -> Optional[FileExtractor]:
 
 
 # ---------------------------------------------------------------------------
-# Chunking (~1,000-token passages, R4)
+# Chunking (~1,000-token passages)
 # ---------------------------------------------------------------------------
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -291,7 +387,7 @@ def _split_oversized(text: str, max_tokens: int) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# Retrieval: keyword overlap (phase 1, R4)
+# Retrieval: keyword overlap (phase 1)
 # ---------------------------------------------------------------------------
 
 _STOPWORDS = {
@@ -320,7 +416,7 @@ def _keywords(text: str) -> List[str]:
 
 class SourceIndex:
     """Indexes course folders into the SQLite cache and retrieves the most
-    relevant excerpts per question (R4)."""
+    relevant excerpts per question."""
 
     def __init__(self, cache: SourceCache, max_chunk_tokens: int = 1000):
         self.cache = cache
@@ -392,14 +488,19 @@ class SourceIndex:
         question: str,
         files: Optional[Sequence[str]] = None,
         max_tokens: int = 6000,
+        folder: Optional[str] = None,
+        paths: Optional[Sequence[str]] = None,
     ) -> List[SourceExcerpt]:
         """Score cached chunks by keyword overlap with ``question`` and
         return the top excerpts within the ``max_tokens`` budget.
 
-        ``files`` optionally restricts the search to specific file names or
-        paths (per-note narrowing, R4); when empty, all indexed files are
-        searched. Excerpts carry their citation label (file name + section)
-        and score.
+        ``paths`` restricts the search to exact source files and/or
+        directories (the resolved card sources): a chunk matches when its
+        file is one of the paths or lies directly inside one of the
+        directories. It wins over ``folder``; ``files`` (legacy basename
+        narrowing) wins over both. ``folder`` restricts to one directory.
+        With no restriction, all indexed files are searched. Excerpts carry
+        their citation label (file name + section) and score.
         """
         keywords = set(_keywords(question))
         if not keywords:
@@ -408,11 +509,29 @@ class SourceIndex:
         restrict = None
         if files:
             restrict = {os.path.basename(f) for f in files} | set(files)
+        allowed_files = set()
+        allowed_dirs = set()
+        for p in paths or []:
+            norm = os.path.normpath(os.path.abspath(p))
+            if os.path.isdir(norm):
+                allowed_dirs.add(norm)
+            else:
+                allowed_files.add(norm)
+        if folder:
+            allowed_dirs.add(os.path.normpath(os.path.abspath(folder)))
 
         scored: List[SourceExcerpt] = []
         for chunk in self.cache.all_chunks():
-            if restrict is not None and chunk.file_name not in restrict:
-                continue
+            if restrict is not None:
+                if chunk.file_name not in restrict:
+                    continue
+            elif allowed_files or allowed_dirs:
+                chunk_path = os.path.normpath(os.path.abspath(chunk.path))
+                if (
+                    chunk_path not in allowed_files
+                    and os.path.dirname(chunk_path) not in allowed_dirs
+                ):
+                    continue
             chunk_words = _WORD_RE.findall(chunk.text.lower())
             if not chunk_words:
                 continue
@@ -433,6 +552,7 @@ class SourceIndex:
                     file_name=chunk.file_name,
                     section=chunk.section,
                     text=chunk.text,
+                    path=chunk.path,
                     score=score,
                 )
             )

@@ -1,15 +1,15 @@
-"""Mistral Tutor — Anki add-on entry point (design doc section 2 / section 6).
+"""Mistral Tutor — Anki add-on entry point.
 
-Wires together the components from the class diagram:
+Wires together the components:
 
-- registers the reviewer hooks (R1),
+- registers the reviewer hooks,
 - sets up the toolbar Explain button and the Ctrl+Shift+M / Ctrl+Shift+E
-  shortcuts (R1, R3),
+  shortcuts,
 - owns the SidePanel, ContextBuilder, MistralWorker, SourceIndex and the
   three storage classes,
 - implements the Explain flow: storage check first, fixed API request only
-  on a miss; Regenerate forces one fresh request (R3),
-- creates the "Mistral Tutor Basic" template note type on first run (R4).
+  on a miss; Regenerate forces one fresh request,
+- creates the "Mistral Tutor Basic" template note type on first run.
 
 The whole module is import-safe outside Anki (all aqt imports are guarded)
 so the package can be smoke-tested and scanned without an Anki runtime.
@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import functools
 import os
+import re
+import shutil
 import sys
 import traceback
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from .api import (  # noqa: E402
     EXPLAIN_REQUEST_ANSWER,
@@ -30,7 +32,7 @@ from .api import (  # noqa: E402
     MistralWorker,
     RequestMode,
 )
-from .config import Config, SettingsDialog  # noqa: E402
+from .config import Config, SECRETS_FILENAME, SettingsDialog  # noqa: E402
 from .context import ContextBuilder, Side  # noqa: E402
 from .panel import SidePanel  # noqa: E402
 from .sources import SourceIndex  # noqa: E402
@@ -43,20 +45,20 @@ from .storage import (  # noqa: E402
 
 try:
     from aqt import gui_hooks, mw  # type: ignore
-    from aqt.qt import QAction, QKeySequence, QShortcut, QTimer  # type: ignore
+    from aqt.qt import QKeySequence, QShortcut, QTimer  # type: ignore
 
     ANKI_AVAILABLE = True
 except ImportError:  # pragma: no cover - outside Anki
     gui_hooks = None
     mw = None
-    QAction = QKeySequence = QShortcut = QTimer = None
+    QKeySequence = QShortcut = QTimer = None
     ANKI_AVAILABLE = False
 
-# Bundled third-party wheels (keyring, pypdf, python-pptx, python-docx) are
+# Bundled third-party wheels (pypdf, keyring — both pure Python) are
 # vendored in vendor/ because Anki uses its own Python interpreter. They go
 # on sys.path ONLY inside Anki: outside Anki (tests, scripts) the system
-# Python environment is used, so wheels built for Anki's Python version
-# cannot break local tooling (e.g. cp313 wheels under a cp314 interpreter).
+# Python environment is used. Word/PowerPoint sources are parsed with the
+# standard library, so no native binaries are needed on any OS.
 if ANKI_AVAILABLE:
     _VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
     if os.path.isdir(_VENDOR_DIR) and _VENDOR_DIR not in sys.path:
@@ -69,8 +71,8 @@ DB_FILENAME = "mistral_tutor.db"
 
 def _warn(message: str) -> None:
     """Visible warning on the console (start Anki from a terminal to see
-    it). Failures must never be silent — silent excepts made the Tools menu
-    bug undiagnosable.
+    it). Failures must never be silent — silent excepts make UI wiring bugs
+    undiagnosable.
 
     Must print to stdout, never stderr: Anki replaces sys.stderr with its
     own error handler while loading add-ons, and any write to it makes
@@ -103,30 +105,57 @@ def _after_ui_update(callback) -> None:
         QTimer.singleShot(0, guarded)
 
 
-def _find_tools_menu(mw):
-    """Locate Anki's Tools menu across versions and return it, or None.
+def vendor_platform_mismatches(vendor_dir: str) -> List[str]:
+    """Describe native binaries in vendor/ that cannot load on this
+    OS/Python. Foreign wheels are inert weight and cause confusing import
+    errors, so the add-on warns about them at startup. Pure-Python wheels
+    are portable and never reported."""
+    problems: List[str] = []
+    if not os.path.isdir(vendor_dir):
+        return problems
+    py_version = f"{sys.version_info.major}{sys.version_info.minor}"
+    platform = sys.platform
+    for name in sorted(os.listdir(vendor_dir)):
+        path = os.path.join(vendor_dir, name)
+        if not os.path.isfile(path):
+            continue
+        lower = name.lower()
+        if not lower.endswith((".so", ".pyd", ".dylib", ".dll")):
+            continue
+        tag = re.search(r"(?:cpython-|cp)(\d{3})", lower)
+        if tag and tag.group(1) != py_version:
+            problems.append(
+                f"{name}: built for Python {tag.group(1)}, but Anki runs {py_version}"
+            )
+            continue
+        if platform != "linux" and "linux" in lower:
+            problems.append(f"{name}: Linux binary, but this OS is {platform}")
+        elif platform != "darwin" and ("macosx" in lower or "darwin" in lower):
+            problems.append(f"{name}: macOS binary, but this OS is {platform}")
+        elif platform != "win32" and (
+            "win32" in lower or "win_amd64" in lower or lower.endswith(".pyd")
+        ):
+            problems.append(f"{name}: Windows binary, but this OS is {platform}")
+    return problems
 
-    Current Anki exposes it as ``mw.form.menuTools`` (official add-on docs);
-    some versions expose ``mw.menuTools`` directly. As a last resort the
-    menu bar is searched for a menu whose title contains "tools"."""
-    for candidate in (
-        getattr(getattr(mw, "form", None), "menuTools", None),
-        getattr(mw, "menuTools", None),
-    ):
-        if candidate is not None and hasattr(candidate, "addAction"):
-            return candidate
+
+def _migrate_legacy_file(addon_folder: str, user_dir: str, filename: str, warn) -> None:
+    """Move a user-data file from the add-on folder to the profile folder.
+
+    Older versions stored the database and secrets.json next to the add-on
+    code, which Anki wipes on update/reinstall. Existing users' files are
+    moved once, only when the destination does not exist yet."""
+    if os.path.normpath(addon_folder) == os.path.normpath(user_dir):
+        return
+    legacy = os.path.join(addon_folder, filename)
+    destination = os.path.join(user_dir, filename)
+    if not os.path.isfile(legacy) or os.path.exists(destination):
+        return
     try:
-        for action in mw.menuBar().actions():
-            menu = action.menu()
-            if (
-                menu is not None
-                and hasattr(menu, "addAction")
-                and "tools" in (action.text() or "").lower()
-            ):
-                return menu
-    except Exception:
-        pass
-    return None
+        shutil.move(legacy, destination)
+        warn(f"moved {filename} to the Anki profile folder")
+    except OSError as exc:
+        warn(f"could not move legacy {filename} to the profile folder: {exc}")
 
 
 def _make_explain_link(toolbar, on_explain) -> str:
@@ -195,7 +224,7 @@ def _register_config_action(mw, module: str, fn, warn) -> bool:
 
 class MistralTutorAddOn:
     """The controller that wires everything together when the add-on loads.
-    It is the only class that knows all the others (class diagram 3.1)."""
+    It is the only class that knows all the others."""
 
     def __init__(self, mw):
         if ANKI_AVAILABLE and not API_QT_AVAILABLE:
@@ -212,14 +241,33 @@ class MistralTutorAddOn:
             self._addon_folder = mw.addonManager.addonFolder(__name__)
         except Exception:
             pass
-        self._db_path = os.path.join(self._addon_folder, DB_FILENAME)
+        for problem in vendor_platform_mismatches(os.path.join(self._addon_folder, "vendor")):
+            _warn(f"vendored dependency problem: {problem}")
+        # User data (database, secrets.json) lives in the Anki profile
+        # folder, not the add-on folder: Anki replaces the add-on folder on
+        # update/reinstall, which would destroy chat history, explanations,
+        # the source cache and the stored API key. The add-on folder is only
+        # a fallback when no profile folder is available.
+        self._user_dir = self._addon_folder
+        try:
+            profile_folder = mw.pm.profileFolder()
+            if profile_folder:
+                self._user_dir = profile_folder
+        except Exception:
+            pass
+        _migrate_legacy_file(self._addon_folder, self._user_dir, DB_FILENAME, _warn)
+        _migrate_legacy_file(self._addon_folder, self._user_dir, SECRETS_FILENAME, _warn)
+        self._db_path = os.path.join(self._user_dir, DB_FILENAME)
 
-        # Config (section 5). The API key is never part of this config.
+        # Config. The API key is never part of this config.
         try:
             config_values = mw.addonManager.getConfig(__name__)
         except Exception:
             config_values = None
-        self.config = Config(values=config_values)
+        self.config = Config(
+            values=config_values,
+            secrets_path=os.path.join(self._user_dir, SECRETS_FILENAME),
+        )
 
         # Storage (one shared SQLite database in the add-on folder).
         self.history_storage = ChatHistoryStorage(self._db_path)
@@ -285,16 +333,16 @@ class MistralTutorAddOn:
         self.worker.retryNotice.connect(_guard(self._on_retry_notice))
 
     def register_hooks(self) -> None:
-        """Subscribe to the reviewer hooks (R1)."""
+        """Subscribe to the reviewer hooks."""
         gui_hooks.reviewer_did_show_question.append(_guard(self.on_show_question))
         gui_hooks.reviewer_did_show_answer.append(_guard(self.on_show_answer))
         gui_hooks.reviewer_will_end.append(_guard(self.on_reviewer_will_end))
-        # Fallback for leaving review mode (R1).
+        # Fallback for leaving review mode.
         gui_hooks.state_did_change.append(_guard(self._on_state_did_change))
 
     def setup_toolbar_and_shortcuts(self) -> None:
         """Toolbar Explain button plus Ctrl+Shift+M (toggle panel) and
-        Ctrl+Shift+E (Explain), both configurable (R1, R3)."""
+        Ctrl+Shift+E (Explain), both configurable."""
         # Shortcuts on the main window.
         try:
             self._toggle_shortcut = QShortcut(QKeySequence(self.config.toggle_shortcut), self.mw)
@@ -304,40 +352,18 @@ class MistralTutorAddOn:
         except Exception as exc:
             _warn(f"could not register shortcuts: {exc}")
 
-        # Tools menu entries. The menu lives at mw.form.menuTools on current
-        # Anki; other versions expose it differently, so search the
-        # candidates and warn loudly when none is found.
-        menu = _find_tools_menu(self.mw)
-        if menu is None:
-            _warn(
-                "could not find the Tools menu; menu entries unavailable. "
-                "Use the Settings button in the panel header, or the shortcuts."
-            )
-        else:
-            for label, handler in (
-                ("Mistral Tutor: Toggle panel", self.toggle_panel),
-                ("Mistral Tutor: Explain card", self.on_explain),
-                ("Mistral Tutor: Settings", self.open_settings),
-            ):
-                try:
-                    action = QAction(label, self.mw)
-                    action.triggered.connect(_guard(handler))
-                    menu.addAction(action)
-                except Exception as exc:
-                    _warn(f"could not add menu entry {label!r}: {exc}")
-
         # Top toolbar button. The hook API changed in Anki 26.11:
         # - 26.11+: top_toolbar_did_init_links(links, toolbar), with links
         #   built by toolbar.create_link(cmd, label, func, tip, id)
         # - older: top_toolbar_did_init_append(toolbar) + add_button(...)
-        # Register whichever exists; if neither does, the Tools menu
-        # entries, shortcuts and panel button still work.
+        # Register whichever exists; if neither does, the shortcuts and
+        # panel settings button still work.
         if not _register_toolbar_hook(
             gui_hooks, _guard(self._on_top_toolbar_links), _guard(self._on_top_toolbar_init), _warn
         ):
             _warn(
                 "no supported top-toolbar hook found; "
-                "use Ctrl+Shift+E, the Tools menu, or the panel button"
+                "use Ctrl+Shift+E or the panel settings button"
             )
 
     def _on_top_toolbar_links(self, links, toolbar) -> None:
@@ -345,7 +371,7 @@ class MistralTutorAddOn:
         try:
             links.append(_make_explain_link(toolbar, self.on_explain))
         except Exception as exc:
-            _warn(f"could not add toolbar link: {exc}; use Ctrl+Shift+E or the Tools menu")
+            _warn(f"could not add toolbar link: {exc}; use Ctrl+Shift+E")
 
     def _on_top_toolbar_init(self, toolbar) -> None:
         """Pre-26.11 hook: toolbar.add_button(...) (signature has varied)."""
@@ -363,9 +389,9 @@ class MistralTutorAddOn:
         try:
             toolbar.add_button(None, "Explain", "Explain this card", self.on_explain, "mistral_tutor_explain")
         except Exception as exc:
-            _warn(f"could not add toolbar button: {exc}; use Ctrl+Shift+E or the Tools menu")
+            _warn(f"could not add toolbar button: {exc}; use Ctrl+Shift+E")
 
-    # -- reviewer hooks (flow A, R1) -------------------------------------------
+    # -- reviewer hooks ---------------------------------------------------------
 
     def on_show_question(self, card) -> None:
         self.side = Side.QUESTION
@@ -410,7 +436,7 @@ class MistralTutorAddOn:
         dialog = SettingsDialog(self.mw, self.config, on_save=_save)
         return bool(dialog.exec())
 
-    # -- chat flow (flow B, R2) --------------------------------------------------
+    # -- chat flow ----------------------------------------------------------------
 
     def on_user_message(self, text: str) -> None:
         card = self._current_card()
@@ -434,7 +460,7 @@ class MistralTutorAddOn:
             mode=RequestMode.CHAT,
         )
 
-    # -- Explain flow (flow C, R3) ------------------------------------------------
+    # -- Explain flow --------------------------------------------------------------
 
     def on_explain(self) -> None:
         """Open the panel immediately, then run Explain after a UI yield."""
@@ -450,7 +476,7 @@ class MistralTutorAddOn:
         side = self.side
         stored = self.explain_storage.get(card.id, side.value)
         if stored is not None:
-            # Served locally; no API call at all (R3).
+            # Served locally; no API call at all.
             self.panel.show_explanation(side.value, stored.text)
             return
         self._start_explain_request(card, side)
@@ -528,7 +554,7 @@ class MistralTutorAddOn:
             f"Mistral rate limit hit; retrying (attempt {attempt})…"
         )
 
-    # -- first run (flow D, R4 / section 9.2) ----------------------------------------
+    # -- first run --------------------------------------------------------------------
 
     def on_first_run(self) -> None:
         """Create the dedicated "Mistral Tutor Basic" template note type

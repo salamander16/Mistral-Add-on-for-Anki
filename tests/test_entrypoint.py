@@ -1,10 +1,4 @@
-"""Tests for the entry point's Anki-version-tolerant helpers.
-
-Regression test for the "no settings in Tools" bug: the menu lookup must
-find mw.form.menuTools (current Anki), fall back to mw.menuTools, then to a
-menu-bar title search, and return None (with a visible warning at the call
-site) rather than failing silently.
-"""
+"""Tests for the entry point's Anki-version-tolerant helpers."""
 
 from types import SimpleNamespace
 
@@ -17,84 +11,12 @@ from mistral_tutor import (
     MistralTutorAddOn,
     RequestMode,
     Side,
-    _find_tools_menu,
     _guard,
     _make_explain_link,
     _register_config_action,
     _register_profile_open_hook,
     _register_toolbar_hook,
 )
-
-
-class FakeMenu:
-    def __init__(self):
-        self.added = []
-
-    def addAction(self, action):
-        self.added.append(action)
-
-
-class FakeAction:
-    def __init__(self, text, menu=None):
-        self._text = text
-        self._menu = menu
-
-    def text(self):
-        return self._text
-
-    def menu(self):
-        return self._menu
-
-
-class FakeMenuBar:
-    def __init__(self, actions):
-        self._actions = actions
-
-    def actions(self):
-        return self._actions
-
-
-class FakeForm:
-    def __init__(self, menu_tools=None):
-        self.menuTools = menu_tools
-
-
-class FakeMw:
-    def __init__(self, form=None, menu_tools=None, menubar=None):
-        self.form = form
-        self.menuTools = menu_tools
-        self._menubar = menubar
-
-    def menuBar(self):
-        if self._menubar is None:
-            raise AttributeError("no menu bar")
-        return self._menubar
-
-
-def test_find_tools_menu_prefers_form_menu_tools():
-    menu = FakeMenu()
-    mw = FakeMw(form=FakeForm(menu), menu_tools=FakeMenu())
-    assert _find_tools_menu(mw) is menu
-
-
-def test_find_tools_menu_falls_back_to_mw_menu_tools():
-    menu = FakeMenu()
-    mw = FakeMw(form=FakeForm(None), menu_tools=menu)
-    assert _find_tools_menu(mw) is menu
-
-
-def test_find_tools_menu_searches_menubar_by_title():
-    menu = FakeMenu()
-    bar = FakeMenuBar([FakeAction("&File"), FakeAction("&Tools", menu)])
-    mw = FakeMw(form=None, menu_tools=None, menubar=bar)
-    assert _find_tools_menu(mw) is menu
-
-
-def test_find_tools_menu_returns_none_when_missing():
-    bar = FakeMenuBar([FakeAction("&File")])
-    assert _find_tools_menu(FakeMw(form=None, menu_tools=None, menubar=bar)) is None
-    assert _find_tools_menu(FakeMw()) is None
-    assert _find_tools_menu(object()) is None
 
 
 # ---------------------------------------------------------------------------
@@ -479,3 +401,83 @@ def test_explain_stream_finish_does_not_append_full_text_twice():
 
     assert fake._pending_explain is None
     assert calls == [("put", 7, "question", "streamed explanation"), "finish"]
+
+
+# ---------------------------------------------------------------------------
+# Cross-platform helpers: vendor binary check + legacy file migration
+# ---------------------------------------------------------------------------
+
+
+def test_vendor_mismatches_flags_foreign_python_version(tmp_path):
+    import sys as _sys
+
+    py = f"{_sys.version_info.major}{_sys.version_info.minor}"
+    other = "398" if py != "398" else "397"
+    (tmp_path / f"mod.cpython-{other}-x86_64-linux-gnu.so").write_bytes(b"")
+    # Matching tag and no OS keyword: clean on every platform.
+    (tmp_path / f"ok.cpython-{py}.so").write_bytes(b"")
+    (tmp_path / "pure_module.py").write_bytes(b"")
+
+    problems = entrypoint.vendor_platform_mismatches(str(tmp_path))
+
+    assert any(other in p for p in problems)
+    assert not any(p.startswith("ok.") for p in problems)
+    assert not any(p.startswith("pure_module.py") for p in problems)
+
+
+def test_vendor_mismatches_flags_foreign_os(tmp_path, monkeypatch):
+    import sys as _sys
+
+    monkeypatch.setattr(_sys, "platform", "darwin")
+    py = f"{_sys.version_info.major}{_sys.version_info.minor}"
+    (tmp_path / f"mod.cpython-{py}-x86_64-linux-gnu.so").write_bytes(b"")
+
+    problems = entrypoint.vendor_platform_mismatches(str(tmp_path))
+
+    assert any("Linux binary" in p for p in problems)
+
+
+def test_vendor_mismatches_missing_or_clean_dir(tmp_path):
+    assert entrypoint.vendor_platform_mismatches(str(tmp_path / "nope")) == []
+    (tmp_path / "pypdf").mkdir()
+    assert entrypoint.vendor_platform_mismatches(str(tmp_path)) == []
+
+
+def test_migrate_legacy_file_moves_once(tmp_path):
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (addon / "mistral_tutor.db").write_bytes(b"data")
+    warnings = []
+
+    entrypoint._migrate_legacy_file(str(addon), str(profile), "mistral_tutor.db", warnings.append)
+
+    assert (profile / "mistral_tutor.db").read_bytes() == b"data"
+    assert not (addon / "mistral_tutor.db").exists()
+    assert any("moved" in w for w in warnings)
+
+
+def test_migrate_legacy_file_keeps_existing_destination(tmp_path):
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (addon / "mistral_tutor.db").write_bytes(b"old")
+    (profile / "mistral_tutor.db").write_bytes(b"new")
+
+    entrypoint._migrate_legacy_file(str(addon), str(profile), "mistral_tutor.db", lambda m: None)
+
+    assert (profile / "mistral_tutor.db").read_bytes() == b"new"
+    assert (addon / "mistral_tutor.db").read_bytes() == b"old"
+
+
+def test_migrate_legacy_file_noop_when_same_folder_or_missing(tmp_path):
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    warnings = []
+    # Same folder: nothing to migrate.
+    entrypoint._migrate_legacy_file(str(addon), str(addon), "x.db", warnings.append)
+    # Missing legacy file: nothing to migrate.
+    entrypoint._migrate_legacy_file(str(addon), str(tmp_path / "profile"), "x.db", warnings.append)
+    assert warnings == []

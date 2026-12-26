@@ -1,8 +1,7 @@
-"""Side panel: QDockWidget hosting the chat webview UI (design doc
-section 2.1 / R1-R3).
+"""Side panel: QDockWidget hosting the chat webview UI.
 
 The panel contains only the chat UI; the Explain button lives on the Anki
-toolbar and routes through the add-on entry point (R3). JavaScript reaches
+toolbar and routes through the add-on entry point. JavaScript reaches
 Python through the standard ``pycmd`` bridge; Python pushes streamed tokens
 into the page with ``webview.eval()``.
 
@@ -18,6 +17,7 @@ helpers (``js_str``, ``parse_pycmd``, ``PanelState``) are unit-tested there.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from typing import Callable, List, Optional, Tuple
@@ -28,6 +28,7 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 MATHJAX_PATH = os.path.join(WEB_DIR, "vendor", "mathjax", "tex-chtml-full.js")
 
 
+@functools.lru_cache(maxsize=1)
 def load_panel_html() -> str:
     """Build the panel page: panel.html with panel.js and the vendored
     MathJax bundle inlined into it.
@@ -35,6 +36,10 @@ def load_panel_html() -> str:
     Inlining (rather than script src) avoids relative-path issues inside
     the Anki webview and lets math render offline, exactly like Anki's
     own reviewer — the bundle is the same file Anki ships for cards.
+
+    Cached: the MathJax bundle is ~1.3 MB, so the assembled page is built
+    once and reused (``load_panel_html.cache_clear()`` forces a rebuild,
+    e.g. after editing the web assets during development).
     """
     with open(os.path.join(WEB_DIR, "panel.html"), "r", encoding="utf-8") as handle:
         html = handle.read()
@@ -92,7 +97,7 @@ the dotted handle at the edge of the screen.
 MIN_EXPANDED_WIDTH = 200
 """Widths below this are treated as accidental drags, not remembered."""
 
-DEFAULT_PANEL_WIDTH = 420
+DEFAULT_PANEL_WIDTH = 630
 """Width used when reopening before any user-sized width is known."""
 
 
@@ -189,7 +194,7 @@ if QT_AVAILABLE:
             self._apply_width(CLOSED_WIDTH)
             QTimer.singleShot(0, lambda: self._apply_width(CLOSED_WIDTH))
 
-        # -- public API (class diagram) ---------------------------------------
+        # -- public API --------------------------------------------------------
 
         def _flush_layout(self) -> None:
             """Apply pending layout so width()/visibility reads are current.
@@ -317,7 +322,7 @@ if QT_AVAILABLE:
                 if text:
                     self._on_user_message(text)
             elif action == "clear":
-                # Clear only clears the chat; never stored explanations (R3).
+                # Clear only clears the chat; never stored explanations.
                 if self.current_card_id is not None:
                     self.history_storage.clear(self.current_card_id)
                 self.clear_chat()

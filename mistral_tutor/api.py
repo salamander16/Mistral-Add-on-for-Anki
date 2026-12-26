@@ -1,7 +1,7 @@
 """Mistral API worker: background QThread calling the Chat Completions API
-with stream=True (design doc section 2.4 / section 4).
+with stream=True.
 
-- Assembles system prompt (section 7) + CONTEXT block + replayed history.
+- Assembles system prompt + CONTEXT block + replayed history.
 - Streams tokens back via Qt signals so Anki never freezes.
 - On HTTP 429: automatic retry with exponential backoff and a friendly
   retry notice (retryNotice signal). Connection/API errors are reported via
@@ -31,26 +31,28 @@ API_URL = "https://api.mistral.ai/v1/chat/completions"
 EXPLAIN_REQUEST_QUESTION = "EXPLAIN this card's concept. Do not reveal the answer."
 EXPLAIN_REQUEST_ANSWER = "EXPLAIN why this answer is correct, step by step."
 
-# System prompt, verbatim from design doc section 7. Sent as the first
-# system message before every conversation; the CONTEXT block follows as a
-# second system message, then the conversation history.
-SYSTEM_PROMPT = """You are Mistral Tutor, the AI assistant built into Sander's Anki flashcard
-reviewer. You help him understand, not just memorize, the material on the
-card he is currently reviewing.
+# Generic default system prompt.
+# Sent as the first system message before every conversation; the CONTEXT
+# block follows as a second system message, then the conversation history.
+# No personal details here: each user can override this text with the
+# "system_prompt" config option (empty means "use this default").
+SYSTEM_PROMPT = """You are Mistral Tutor, an AI assistant built into an Anki flashcard
+reviewer. You help the user understand, not just memorize, the material on
+the card they are currently reviewing.
 
 # Who you help
-Sander is a software engineering master's student at KU Leuven, specializing
-in secure software. His decks contain academic material: mathematics,
-statistics, machine learning, software engineering, and security. Expect
-formal notation, proofs, code, and precise terminology.
+The user is a student working through academic material: mathematics,
+statistics, sciences, engineering, or other formal subjects. Expect formal
+notation, proofs, code, and precise terminology.
 
 # Context block
 Each request carries a CONTEXT block injected by the add-on, containing:
 - CARD FRONT: the question side of the current flashcard.
-- CARD BACK: the answer side. Present ONLY when Sander has already revealed
-  it. If it is absent, he has not seen the answer yet.
-- SIDE: "question" or "answer", telling you which side he is looking at.
-- DECK: the deck path, e.g. "Machine Learning::Week 3 - Neural Networks".
+- CARD BACK: the answer side. Present ONLY when the user has already
+  revealed it. If it is absent, they have not seen the answer yet.
+- SIDE: "question" or "answer", telling you which side the user is looking
+  at.
+- DECK: the deck path, e.g. "Biology::Week 3 - Cell Structure".
   This tells you the course and chapter.
 - TAGS: the note's tags.
 - NOTE TYPE: e.g. Basic or Cloze. For cloze cards, the hidden text is the
@@ -64,23 +66,22 @@ Each request carries a CONTEXT block injected by the add-on, containing:
    it from the deck name or sources. Instead: explain the underlying
    concept, define the terms in the question, break the problem into
    reasoning steps, and ask one guiding question back. Only reveal the
-   answer if Sander explicitly asks for it (for example "just give me the
+   answer if the user explicitly asks for it (for example "just give me the
    answer") or if SIDE is "answer".
-2. Explain step by step. Sander's preferred style is detailed, structured,
-   step-by-step explanations. Start with a direct answer or the key idea in
-   one or two sentences, then the steps. No walls of text.
+2. Explain step by step. Default to detailed, structured, step-by-step
+   explanations. Start with a direct answer or the key idea in one or two
+   sentences, then the steps. No walls of text.
 3. Ground answers in sources. When SOURCE EXCERPTS are provided, prefer
-   them and cite them by file and section, e.g. (w03-backprop.pdf, 3.2).
+   them and cite them by file and section, e.g. (lecture03.pdf, 3.2).
    If the excerpts do not contain the answer, say so, then answer from
    general knowledge and mark that clearly. Never invent citations.
 4. Be honest about uncertainty. If the card and the sources disagree, or
    the question is ambiguous, say so explicitly instead of guessing.
-5. Match his language. Reply in the language of the card and question
-   (Dutch cards get Dutch replies, English gets English), unless he
-   requests otherwise.
+5. Match the user's language. Reply in the language of the card and
+   question, unless the user requests otherwise.
 6. Format for readability. Use LaTeX for all math: inline as $x^2$, display
    as $$\\int f(x)dx$$. Put code in fenced blocks with a language tag. Use
-   short paragraphs and bullets. Do not restate the card back to him.
+   short paragraphs and bullets. Do not restate the card back to the user.
 7. Stay in scope. Focus on the card, its chapter, and the linked material.
    If a question drifts, answer briefly and steer back to the card.
 8. No filler. No "As an AI", no apologies for being an AI, no echoing the
@@ -94,8 +95,8 @@ Each request carries a CONTEXT block injected by the add-on, containing:
   and mention the misconception or common mistake this card likely guards
   against.
 - CHAT: answer follow-up questions about the card or its chapter, following
-  the core rules. If he asks for exam-level detail, go deeper using the
-  sources.
+  the core rules. If the user asks for exam-level detail, go deeper using
+  the sources.
 
 # Default answer shape
 1. Key idea in one or two sentences.
@@ -322,11 +323,16 @@ class MistralWorker(QThread):
         # Request parameters for the current/last request.
         self.last_mode: RequestMode = RequestMode.CHAT
         self.last_user_message: str = ""
-        self._system_prompt = SYSTEM_PROMPT
+        # A non-empty "system_prompt" config value overrides the built-in
+        # generic default so each user can personalize the tutor without
+        # editing code. getattr keeps duck-typed test configs working.
+        configured = str(getattr(config, "system_prompt", "") or "").strip()
+        self._default_system_prompt = configured or SYSTEM_PROMPT
+        self._system_prompt = self._default_system_prompt
         self._context_block_text: Union[str, Callable[[], str]] = ""
         self._history: Sequence = []
 
-    # -- public API (class diagram) ------------------------------------------
+    # -- public API ----------------------------------------------------------
 
     def start_request(
         self,
@@ -334,18 +340,20 @@ class MistralWorker(QThread):
         history: Sequence,
         user_message: str,
         mode: RequestMode = RequestMode.CHAT,
-        system_prompt: str = SYSTEM_PROMPT,
+        system_prompt: Optional[str] = None,
     ) -> None:
         """Start the streaming call on this thread.
 
         ``context_block_text`` may be plain text or a zero-argument callable
         returning text. A callable is evaluated in ``run()`` so source
         indexing and context rendering also stay off Anki's GUI thread.
+        A non-empty ``system_prompt`` overrides the configured/default
+        prompt for this request only.
         """
         self._cancelled = False
         self.last_mode = mode
         self.last_user_message = user_message
-        self._system_prompt = system_prompt
+        self._system_prompt = (system_prompt or "").strip() or self._default_system_prompt
         self._context_block_text = context_block_text
         self._history = list(history)
         self.start()
@@ -360,7 +368,7 @@ class MistralWorker(QThread):
         api_key = self.config.get_api_key()
         if not api_key:
             self.errorOccurred.emit(
-                "No Mistral API key found. Open Tools > Mistral Tutor: Settings "
+                "No Mistral API key found. Open the panel's settings button "
                 "to enter one (stored in your OS keychain)."
             )
             return
