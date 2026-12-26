@@ -6,10 +6,12 @@ import pytest
 
 from mistral_tutor import panel
 from mistral_tutor.panel import (
+    CLOSED_MAX_WIDTH,
     CLOSED_WIDTH,
     DEFAULT_PANEL_WIDTH,
     MIN_EXPANDED_WIDTH,
     PanelState,
+    is_closed,
     js_str,
     load_panel_html,
     parse_pycmd,
@@ -98,3 +100,26 @@ def test_load_panel_html_script_tags_stay_balanced():
     # The inlined bundle must not contain tags that would truncate the page.
     html = load_panel_html()
     assert html.count("<script") == html.count("</script>")
+
+
+# ---------------------------------------------------------------------------
+# is_closed: drag-close leaves a sliver (~8px), not 0 — threshold must cover it
+# ---------------------------------------------------------------------------
+
+
+def test_is_closed_covers_drag_sliver():
+    assert is_closed(0)
+    assert is_closed(CLOSED_WIDTH)  # programmatic close (1px)
+    assert is_closed(8)  # measured drag-close sliver
+    assert is_closed(CLOSED_MAX_WIDTH)  # boundary
+
+
+def test_is_closed_open_widths():
+    assert not is_closed(CLOSED_MAX_WIDTH + 1)
+    assert not is_closed(400)
+
+
+def test_is_closed_hidden_dock():
+    # A hidden dock keeps its old width — visibility must decide, not width.
+    assert is_closed(400, visible=False)
+    assert is_closed(0, visible=False)

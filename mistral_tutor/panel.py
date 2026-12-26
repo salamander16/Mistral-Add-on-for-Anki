@@ -80,6 +80,15 @@ CLOSED_WIDTH = 1
 handle remains visible at the edge of the screen, and it stays grabbable.
 """
 
+CLOSED_MAX_WIDTH = 24
+"""Widths at or below this count as closed.
+
+Dragging the separator to the edge does not reach 0 — it bottoms out at
+a few pixels (the separator handle itself, ~8px measured offscreen), so
+the closed test must sit above that sliver. 24px is still visually just
+the dotted handle at the edge of the screen.
+"""
+
 MIN_EXPANDED_WIDTH = 200
 """Widths below this are treated as accidental drags, not remembered."""
 
@@ -111,6 +120,17 @@ class PanelState:
     def target_width(self) -> int:
         """Width to restore when reopening the panel."""
         return self._width
+
+
+def is_closed(width: int, visible: bool = True) -> bool:
+    """Decide from actual geometry whether the panel counts as closed.
+
+    Closed means: hidden, or at/below ``CLOSED_MAX_WIDTH`` (the sliver
+    that remains when the user drags the separator to the edge — only
+    the dotted handle shows). Decisions use this instead of a cached
+    flag, which could go stale when layout events arrive out of order.
+    """
+    return not visible or width <= CLOSED_MAX_WIDTH
 
 
 try:
@@ -173,25 +193,28 @@ if QT_AVAILABLE:
 
         # -- public API (class diagram) ---------------------------------------
 
-        def _current_width(self) -> int:
-            """Actual dock width, flushing pending layout first.
+        def _flush_layout(self) -> None:
+            """Apply pending layout so width()/visibility reads are current.
 
-            ``resizeDocks`` applies sizes through the event loop, so a plain
-            ``width()`` read can be stale; flushing LayoutRequest events
-            makes the read reflect the latest requested size.
+            ``resizeDocks`` and ``setVisible`` apply through the event loop,
+            so plain reads can be stale; flushing LayoutRequest events makes
+            them reflect the latest requested state.
             """
             QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+
+        def _current_width(self) -> int:
+            """Actual dock width, with pending layout flushed first."""
+            self._flush_layout()
             return self.width()
 
         def is_expanded(self) -> bool:
-            """True when the panel has visible width; False = closed to zero."""
-            return self._current_width() > CLOSED_WIDTH
+            """True when the panel is visibly open; False = closed sliver."""
+            return not is_closed(self._current_width(), self.isVisible())
 
         def toggle(self) -> None:
-            """Close to zero width or reopen — the panel is never hidden."""
-            width = self._current_width()
-            if width > CLOSED_WIDTH:
-                self._state.remember(width)
+            """Close to the sliver or reopen — the panel is never hidden."""
+            if self.is_expanded():
+                self._state.remember(self._current_width())
                 self._apply_width(CLOSED_WIDTH)
             else:
                 self._apply_width(self._state.target_width())
@@ -203,17 +226,23 @@ if QT_AVAILABLE:
             self._apply_width(self._state.target_width())
 
         def collapse(self) -> None:
-            """Close to zero width, remembering the current width."""
-            width = self._current_width()
-            if width <= CLOSED_WIDTH:
+            """Close to the sliver, remembering the current width."""
+            if not self.is_expanded():
                 return
-            self._state.remember(width)
+            self._state.remember(self._current_width())
             self._apply_width(CLOSED_WIDTH)
 
         def _apply_width(self, width: int) -> None:
-            """Resize the dock (never hide it: closed means zero width)."""
+            """Show and resize the dock (closed means sliver, not hidden).
+
+            The flush between showing and resizing matters when the dock
+            was hidden: the layout must register it as visible before
+            resizeDocks will size it.
+            """
             self.setVisible(True)
+            self._flush_layout()
             self.mw.resizeDocks([self], [width], Qt.Orientation.Horizontal)
+            self._flush_layout()
 
         def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
             """Remember sane widths from manual drags.
