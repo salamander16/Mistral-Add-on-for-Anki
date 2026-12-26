@@ -30,8 +30,8 @@ DEFAULT_CONFIG: Dict[str, object] = {
     "model": "mistral-small-latest",
     "temperature": 0.3,
     "deck_sources": {
-        "Machine Learning": "~/Documents/kuleuven/ml/",
-        "Secure Software*": "~/Documents/kuleuven/secure-software/",
+        "Machine Learning": "~/Documents/courses/machine-learning/",
+        "Secure Software*": "~/Documents/courses/secure-software/",
     },
     "note_source_field": "Sources",
     "max_source_tokens": 6000,
