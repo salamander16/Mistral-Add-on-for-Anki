@@ -88,6 +88,13 @@ def _guard(fn):
     return wrapper
 
 
+class _NullPanel:
+    """No-op stand-in for SidePanel (MISTRAL_TUTOR_NO_PANEL=1 debug switch)."""
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: None
+
+
 def _find_tools_menu(mw):
     """Locate Anki's Tools menu across versions and return it, or None.
 
@@ -215,16 +222,19 @@ class MistralTutorAddOn:
         )
         self.worker = MistralWorker(self.config)
 
-        # UI.
-        self.panel = SidePanel(
-            mw,
-            history_storage=self.history_storage,
-            explain_storage=self.explain_storage,
-            on_user_message=_guard(self.on_user_message),
-            on_regenerate=_guard(self.on_regenerate),
-            on_stop=_guard(self.on_stop),
-            on_settings=_guard(self.open_settings),
-        )
+        # UI. MISTRAL_TUTOR_NO_PANEL=1 swaps in a no-op panel (debug bisection).
+        if os.environ.get("MISTRAL_TUTOR_NO_PANEL") == "1":
+            self.panel = _NullPanel()
+        else:
+            self.panel = SidePanel(
+                mw,
+                history_storage=self.history_storage,
+                explain_storage=self.explain_storage,
+                on_user_message=_guard(self.on_user_message),
+                on_regenerate=_guard(self.on_regenerate),
+                on_stop=_guard(self.on_stop),
+                on_settings=_guard(self.open_settings),
+            )
 
         # Reviewer state.
         self.side: Side = Side.QUESTION
@@ -236,13 +246,15 @@ class MistralTutorAddOn:
         # Add-ons list "Config" button -> our settings dialog (Anki's
         # setConfigAction API). Also ship config.json with the defaults so
         # getConfig()/the Config button have a valid base configuration.
-        _register_config_action(self.mw, __name__, _guard(self.open_settings), _warn)
+        if os.environ.get("MISTRAL_TUTOR_NO_CONFIG_ACTION") != "1":
+            _register_config_action(self.mw, __name__, _guard(self.open_settings), _warn)
         # First-run setup needs an open collection: mw.col is None while
         # add-ons load (Anki opens the profile afterwards), so defer to
         # profile_did_open. Without that hook, run immediately (the col
         # guard inside on_first_run makes that a safe no-op).
-        if not _register_profile_open_hook(gui_hooks, _guard(self.on_first_run), _warn):
-            self.on_first_run()
+        if os.environ.get("MISTRAL_TUTOR_NO_FIRST_RUN") != "1":
+            if not _register_profile_open_hook(gui_hooks, _guard(self.on_first_run), _warn):
+                self.on_first_run()
         _warn("initialized OK")
 
     # -- Anki helpers ---------------------------------------------------------
@@ -276,20 +288,23 @@ class MistralTutorAddOn:
     def setup_toolbar_and_shortcuts(self) -> None:
         """Toolbar Explain button plus Ctrl+Shift+M (toggle panel) and
         Ctrl+Shift+E (Explain), both configurable (R1, R3)."""
-        # Shortcuts on the main window.
-        try:
-            self._toggle_shortcut = QShortcut(QKeySequence(self.config.toggle_shortcut), self.mw)
-            self._toggle_shortcut.activated.connect(_guard(self.toggle_panel))
-            self._explain_shortcut = QShortcut(QKeySequence(self.config.explain_shortcut), self.mw)
-            self._explain_shortcut.activated.connect(_guard(self.on_explain))
-        except Exception as exc:
-            _warn(f"could not register shortcuts: {exc}")
+        # Shortcuts on the main window. MISTRAL_TUTOR_NO_SHORTCUTS=1 skips.
+        if os.environ.get("MISTRAL_TUTOR_NO_SHORTCUTS") != "1":
+            try:
+                self._toggle_shortcut = QShortcut(QKeySequence(self.config.toggle_shortcut), self.mw)
+                self._toggle_shortcut.activated.connect(_guard(self.toggle_panel))
+                self._explain_shortcut = QShortcut(QKeySequence(self.config.explain_shortcut), self.mw)
+                self._explain_shortcut.activated.connect(_guard(self.on_explain))
+            except Exception as exc:
+                _warn(f"could not register shortcuts: {exc}")
 
         # Tools menu entries. The menu lives at mw.form.menuTools on current
         # Anki; other versions expose it differently, so search the
         # candidates and warn loudly when none is found.
-        menu = _find_tools_menu(self.mw)
-        if menu is None:
+        menu = None if os.environ.get("MISTRAL_TUTOR_NO_MENU") == "1" else _find_tools_menu(self.mw)
+        if os.environ.get("MISTRAL_TUTOR_NO_MENU") == "1":
+            pass
+        elif menu is None:
             _warn(
                 "could not find the Tools menu; menu entries unavailable. "
                 "Use the Settings button in the panel header, or the shortcuts."
@@ -313,7 +328,9 @@ class MistralTutorAddOn:
         # - older: top_toolbar_did_init_append(toolbar) + add_button(...)
         # Register whichever exists; if neither does, the Tools menu
         # entries, shortcuts and panel button still work.
-        if not _register_toolbar_hook(
+        if os.environ.get("MISTRAL_TUTOR_NO_TOOLBAR") == "1":
+            pass
+        elif not _register_toolbar_hook(
             gui_hooks, _guard(self._on_top_toolbar_links), _guard(self._on_top_toolbar_init), _warn
         ):
             _warn(
