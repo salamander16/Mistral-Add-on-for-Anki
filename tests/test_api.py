@@ -154,6 +154,47 @@ def test_worker_streams_tokens_and_finishes(make_config):
     assert worker.last_mode is RequestMode.CHAT
 
 
+def test_context_factory_is_deferred_until_worker_run(make_config, monkeypatch):
+    events = []
+
+    def context_factory():
+        events.append("context")
+        return "CTX"
+
+    def fake_post(url, headers, payload, timeout=60):
+        events.append("http")
+        return HttpResponse(200, [sse_line("ok"), b"data: [DONE]"])
+
+    worker = make_worker(make_config, fake_post)
+    monkeypatch.setattr(worker, "start", lambda: events.append("start"))
+
+    worker.start_request(context_factory, [], "q")
+
+    assert events == ["start"]  # factory did not run on the caller's thread
+
+    worker.run()
+
+    assert events == ["start", "context", "http"]
+    assert worker.requestFinished.emissions == [("ok",)]
+
+
+def test_context_factory_error_is_reported_without_http(make_config):
+    def bad_context():
+        raise OSError("bad source")
+
+    def fake_post(url, headers, payload, timeout=60):
+        raise AssertionError("HTTP must not run after context preparation fails")
+
+    worker = make_worker(make_config, fake_post)
+    worker.start_request(bad_context, [], "q")
+
+    assert len(worker.errorOccurred.emissions) == 1
+    message = worker.errorOccurred.emissions[0][0]
+    assert "Could not prepare card context" in message
+    assert "bad source" in message
+    assert worker.requestFinished.emissions == []
+
+
 def test_worker_without_api_key_reports_error_and_never_calls_http(make_config):
     def fake_post(url, headers, payload, timeout=60):
         raise AssertionError("HTTP must not be called without an API key")

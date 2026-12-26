@@ -138,6 +138,25 @@ class ContextBlock:
         return "\n".join(lines).strip()
 
 
+@dataclass
+class CardSnapshot:
+    """Plain card data captured on Anki's GUI thread.
+
+    No Anki Card/Note objects cross into the worker thread. Source paths are
+    included so indexing and retrieval can happen later in the background.
+    """
+
+    side: Side
+    card_front: str
+    card_back: Optional[str]
+    deck_path: str
+    tags: List[str]
+    note_type: str
+    is_cloze: bool
+    source_paths: List[str]
+    source_files: List[str]
+
+
 # ---------------------------------------------------------------------------
 # ContextBuilder
 # ---------------------------------------------------------------------------
@@ -218,16 +237,13 @@ class ContextBuilder:
 
     # -- context block assembly ----------------------------------------------
 
-    def build_context_block(
-        self,
-        card,
-        side: Side,
-        question_text: str = "",
-    ) -> ContextBlock:
-        """Collect front/back, deck path, tags, note type, source files and
-        excerpts for ``card``. ``question_text`` is the current user message
-        (or the fixed Explain request) used for source retrieval."""
-        # Rendered sides, never raw note fields (cloze safety, section 9.4).
+    def snapshot_card(self, card, side: Side) -> CardSnapshot:
+        """Capture Anki objects as plain data on the GUI thread.
+
+        Rendered sides are used, never raw note fields (cloze safety). The
+        returned snapshot contains no Card/Note references and is safe to
+        pass to a background worker.
+        """
         card_front = strip_html(card.question())
         card_back = strip_html(card.answer()) if side is Side.ANSWER else None
 
@@ -235,21 +251,9 @@ class ContextBuilder:
         tags = list(getattr(note, "tags", []) or [])
         note_type_name, is_cloze = _note_type_info(note)
         deck_path = self._deck_name_resolver(card) or ""
-
         source_paths = self.resolve_source_files(note, deck_path)
         source_files = [os.path.basename(p) if os.path.isfile(p) else p for p in source_paths]
-
-        excerpts: List[SourceExcerpt] = []
-        if self.source_index is not None and source_paths:
-            self.source_index.index_paths(source_paths)
-            retrieval_query = question_text or card_front
-            excerpts = self.source_index.search(
-                retrieval_query,
-                files=[os.path.basename(p) for p in source_paths if os.path.isfile(p)],
-                max_tokens=getattr(self.config, "max_source_tokens", 6000),
-            )
-
-        return ContextBlock(
+        return CardSnapshot(
             side=side,
             card_front=card_front,
             card_back=card_back,
@@ -257,6 +261,56 @@ class ContextBuilder:
             tags=tags,
             note_type=note_type_name,
             is_cloze=is_cloze,
+            source_paths=source_paths,
             source_files=source_files,
+        )
+
+    def build_from_snapshot(
+        self,
+        snapshot: CardSnapshot,
+        question_text: str = "",
+    ) -> ContextBlock:
+        """Index sources and assemble a ContextBlock from plain card data.
+
+        This method performs file and SQLite work and is intended to run in
+        the request worker, not on Anki's GUI thread.
+        """
+        excerpts: List[SourceExcerpt] = []
+        if self.source_index is not None and snapshot.source_paths:
+            self.source_index.index_paths(snapshot.source_paths)
+            retrieval_query = question_text or snapshot.card_front
+            excerpts = self.source_index.search(
+                retrieval_query,
+                files=[
+                    os.path.basename(p)
+                    for p in snapshot.source_paths
+                    if os.path.isfile(p)
+                ],
+                max_tokens=getattr(self.config, "max_source_tokens", 6000),
+            )
+
+        return ContextBlock(
+            side=snapshot.side,
+            card_front=snapshot.card_front,
+            card_back=snapshot.card_back,
+            deck_path=snapshot.deck_path,
+            tags=snapshot.tags,
+            note_type=snapshot.note_type,
+            is_cloze=snapshot.is_cloze,
+            source_files=snapshot.source_files,
             source_excerpts=excerpts,
         )
+
+    def build_context_block(
+        self,
+        card,
+        side: Side,
+        question_text: str = "",
+    ) -> ContextBlock:
+        """Synchronous compatibility wrapper for tests and existing callers.
+
+        The addon itself uses ``snapshot_card`` on the GUI thread followed by
+        ``build_from_snapshot`` in the worker.
+        """
+        snapshot = self.snapshot_card(card, side)
+        return self.build_from_snapshot(snapshot, question_text=question_text)

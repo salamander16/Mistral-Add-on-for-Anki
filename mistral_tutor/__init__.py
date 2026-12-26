@@ -26,6 +26,7 @@ from typing import Optional, Tuple
 from .api import (  # noqa: E402
     EXPLAIN_REQUEST_ANSWER,
     EXPLAIN_REQUEST_QUESTION,
+    QT_AVAILABLE as API_QT_AVAILABLE,
     MistralWorker,
     RequestMode,
 )
@@ -42,13 +43,13 @@ from .storage import (  # noqa: E402
 
 try:
     from aqt import gui_hooks, mw  # type: ignore
-    from aqt.qt import QAction, QKeySequence, QShortcut  # type: ignore
+    from aqt.qt import QAction, QKeySequence, QShortcut, QTimer  # type: ignore
 
     ANKI_AVAILABLE = True
 except ImportError:  # pragma: no cover - outside Anki
     gui_hooks = None
     mw = None
-    QAction = QKeySequence = QShortcut = None
+    QAction = QKeySequence = QShortcut = QTimer = None
     ANKI_AVAILABLE = False
 
 # Bundled third-party wheels (keyring, pypdf, python-pptx, python-docx) are
@@ -91,6 +92,15 @@ def _guard(fn):
         return None
 
     return wrapper
+
+
+def _after_ui_update(callback) -> None:
+    """Let Qt paint pending UI changes before starting heavy work."""
+    guarded = _guard(callback)
+    if QTimer is None:  # Outside Anki, keep tests and imports synchronous.
+        guarded()
+    else:
+        QTimer.singleShot(0, guarded)
 
 
 def _find_tools_menu(mw):
@@ -188,6 +198,11 @@ class MistralTutorAddOn:
     It is the only class that knows all the others (class diagram 3.1)."""
 
     def __init__(self, mw):
+        if ANKI_AVAILABLE and not API_QT_AVAILABLE:
+            raise RuntimeError(
+                "Mistral Tutor could not load its Qt worker; refusing to run "
+                "API calls synchronously on Anki's GUI thread"
+            )
         self.mw = mw
         # Diagnostic: visible when Anki is started from a terminal; tells us
         # which Python the add-on actually runs on (matters for vendor/ wheels).
@@ -407,11 +422,13 @@ class MistralTutorAddOn:
         history = self.history_storage.load(card.id, self.config.max_history_turns)
         self.history_storage.append(card.id, ChatMessage(role="user", content=text))
         self.panel.set_status("Indexing sources and contacting Mistral…")
-        # First-use source indexing happens here (cached afterwards); the
-        # API call itself runs on the worker thread so Anki never freezes.
-        block = self.context_builder.build_context_block(card, self.side, question_text=text)
+        # Only Anki object access stays on the GUI thread. The worker
+        # evaluates this callable for source indexing, rendering and HTTP.
+        snapshot = self.context_builder.snapshot_card(card, self.side)
         self.worker.start_request(
-            context_block_text=block.render(),
+            context_block_text=lambda: self.context_builder.build_from_snapshot(
+                snapshot, question_text=text
+            ).render(),
             history=history,
             user_message=text,
             mode=RequestMode.CHAT,
@@ -420,14 +437,16 @@ class MistralTutorAddOn:
     # -- Explain flow (flow C, R3) ------------------------------------------------
 
     def on_explain(self) -> None:
-        """Explain button: storage check first, fixed request only on a miss.
-        Expands the panel if it is collapsed. No API call on a storage hit."""
+        """Open the panel immediately, then run Explain after a UI yield."""
+        self.panel.expand()
+        _after_ui_update(self._on_explain_after_open)
+
+    def _on_explain_after_open(self) -> None:
+        """Storage check first, fixed request only on a miss."""
         card = self._current_card()
         if card is None:
             self.panel.set_status("No card under review.")
             return
-        if not self.panel.is_expanded():
-            self.panel.expand()
         side = self.side
         stored = self.explain_storage.get(card.id, side.value)
         if stored is not None:
@@ -437,14 +456,15 @@ class MistralTutorAddOn:
         self._start_explain_request(card, side)
 
     def on_regenerate(self) -> None:
-        """Regenerate toolbar control: force one fresh API request; the
-        stored copy for this card and side is overwritten."""
+        """Open immediately, then force a fresh explanation after a UI yield."""
+        self.panel.expand()
+        _after_ui_update(self._on_regenerate_after_open)
+
+    def _on_regenerate_after_open(self) -> None:
         card = self._current_card()
         if card is None:
             self.panel.set_status("No card under review.")
             return
-        if not self.panel.is_expanded():
-            self.panel.expand()
         self._start_explain_request(card, self.side)
 
     def _start_explain_request(self, card, side: Side) -> None:
@@ -452,11 +472,15 @@ class MistralTutorAddOn:
             EXPLAIN_REQUEST_QUESTION if side is Side.QUESTION else EXPLAIN_REQUEST_ANSWER
         )
         self._pending_explain = (card.id, side)
-        self.panel.set_status("Generating explanation…")
-        block = self.context_builder.build_context_block(card, side, question_text=request_text)
+        # Show the assistant placeholder before source indexing and other
+        # request preparation; slow context work must not precede visible UI.
         self.panel.begin_explanation_stream(side.value)
+        self.panel.set_status("Generating explanation…")
+        snapshot = self.context_builder.snapshot_card(card, side)
         self.worker.start_request(
-            context_block_text=block.render(),
+            context_block_text=lambda: self.context_builder.build_from_snapshot(
+                snapshot, question_text=request_text
+            ).render(),
             history=[],
             user_message=request_text,
             mode=RequestMode.EXPLAIN,

@@ -8,6 +8,9 @@ site) rather than failing silently.
 
 from types import SimpleNamespace
 
+import pytest
+
+import mistral_tutor as entrypoint
 from mistral_tutor import (
     NOTE_TYPE_FIELDS,
     NOTE_TYPE_NAME,
@@ -366,30 +369,96 @@ def test_state_did_change_still_accepts_object_states():
     assert calls == []
 
 
+def test_addon_refuses_synchronous_worker_fallback_inside_anki(monkeypatch):
+    monkeypatch.setattr(entrypoint, "ANKI_AVAILABLE", True)
+    monkeypatch.setattr(entrypoint, "API_QT_AVAILABLE", False)
+
+    with pytest.raises(RuntimeError, match="GUI thread"):
+        MistralTutorAddOn(object())
+
+
 # ---------------------------------------------------------------------------
 # Explain output uses the normal chat stream and is shown only on demand
 # ---------------------------------------------------------------------------
 
 
-def test_explain_stored_output_is_shown_when_button_is_pressed():
+def test_explain_opens_panel_then_runs_logic_after_ui_yield(monkeypatch):
+    timer_calls = []
+
+    class FakeQTimer:
+        @staticmethod
+        def singleShot(delay, callback):
+            timer_calls.append((delay, callback))
+
+    monkeypatch.setattr(entrypoint, "QTimer", FakeQTimer)
     calls = []
     card = SimpleNamespace(id=7)
-    fake = SimpleNamespace(
-        _current_card=lambda: card,
-        side=Side.QUESTION,
-        explain_storage=SimpleNamespace(
-            get=lambda card_id, side: SimpleNamespace(text="cached explanation")
-        ),
-        panel=SimpleNamespace(
-            is_expanded=lambda: True,
-            show_explanation=lambda side, text: calls.append((side, text)),
-        ),
-        _start_explain_request=lambda card, side: calls.append("unexpected API request"),
+    addon = object.__new__(MistralTutorAddOn)
+    addon.panel = SimpleNamespace(
+        expand=lambda: calls.append("expand"),
+        show_explanation=lambda side, text: calls.append(("show", side, text)),
+        set_status=lambda text: calls.append(("status", text)),
+    )
+    addon._current_card = lambda: card
+    addon.side = Side.QUESTION
+    addon.explain_storage = SimpleNamespace(
+        get=lambda card_id, side: calls.append(("get", card_id, side))
+        or SimpleNamespace(text="cached explanation")
     )
 
-    MistralTutorAddOn.on_explain(fake)
+    addon.on_explain()
 
-    assert calls == [("question", "cached explanation")]
+    assert calls == ["expand"]
+    assert len(timer_calls) == 1
+    assert timer_calls[0][0] == 0
+
+    timer_calls[0][1]()
+
+    assert calls == [
+        "expand",
+        ("get", 7, "question"),
+        ("show", "question", "cached explanation"),
+    ]
+
+
+def test_explain_placeholder_and_snapshot_precede_background_context():
+    calls = []
+    block = SimpleNamespace(render=lambda: "rendered context")
+    snapshot = object()
+    addon = object.__new__(MistralTutorAddOn)
+    addon._pending_explain = None
+    addon.panel = SimpleNamespace(
+        begin_explanation_stream=lambda side: calls.append(("begin", side)),
+        set_status=lambda text: calls.append(("status", text)),
+    )
+    addon.context_builder = SimpleNamespace(
+        snapshot_card=lambda card, side: calls.append(("snapshot", side)) or snapshot,
+        build_from_snapshot=lambda value, question_text: calls.append(
+            ("context", value, question_text)
+        )
+        or block,
+    )
+    addon.worker = SimpleNamespace(
+        start_request=lambda **kwargs: calls.append(
+            ("request", kwargs["mode"], kwargs["context_block_text"])
+        )
+    )
+
+    addon._start_explain_request(SimpleNamespace(id=7), Side.QUESTION)
+
+    assert calls[:3] == [
+        ("begin", "question"),
+        ("status", "Generating explanation…"),
+        ("snapshot", "question"),
+    ]
+    assert calls[3][:2] == ("request", RequestMode.EXPLAIN)
+    context_factory = calls[3][2]
+    assert callable(context_factory)
+    assert len(calls) == 4  # indexing/rendering has not run on the GUI thread
+
+    assert context_factory() == "rendered context"
+    assert calls[4] == ("context", snapshot, entrypoint.EXPLAIN_REQUEST_QUESTION)
+    assert addon._pending_explain == (7, Side.QUESTION)
 
 
 def test_explain_stream_finish_does_not_append_full_text_twice():

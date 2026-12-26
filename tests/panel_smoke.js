@@ -99,8 +99,14 @@ global.document = {
     return node;
   },
 };
+const bridgeCommands = [];
+const scheduledCallbacks = [];
 global.window = { MathJax: null, console };
-global.pycmd = function () {};
+global.pycmd = function (command) { bridgeCommands.push(command); };
+global.setTimeout = function (callback, delay) {
+  scheduledCallbacks.push({ callback, delay });
+  return scheduledCallbacks.length;
+};
 
 const panelPath = path.join(__dirname, "..", "mistral_tutor", "web", "panel.js");
 vm.runInThisContext(fs.readFileSync(panelPath, "utf8"), { filename: panelPath });
@@ -141,5 +147,26 @@ assert.strictEqual(regenerate.hidden, false);
 clearChat();
 assert.strictEqual(messages.children.length, 0);
 assert.strictEqual(regenerate.hidden, true);
+
+// The typed message and typing indicator exist before Python is called.
+elements.input.value = "  hello tutor  ";
+sendUserMessage();
+assert.strictEqual(elements.input.value, "");
+assert.strictEqual(messages.children.length, 2);
+assert(messages.children[0].classList.contains("user"));
+assert(messages.children[0].lastChild.innerHTML.includes("hello tutor"));
+assert(messages.children[1].classList.contains("assistant"));
+assert.strictEqual(bridgeCommands.length, 0);
+assert.strictEqual(scheduledCallbacks.length, 1);
+assert.strictEqual(scheduledCallbacks[0].delay, 0);
+
+scheduledCallbacks.shift().callback();
+assert.deepStrictEqual(bridgeCommands, ["send:hello tutor"]);
+
+// Blank input neither renders nor schedules bridge work.
+sendUserMessage();
+assert.strictEqual(messages.children.length, 2);
+assert.strictEqual(scheduledCallbacks.length, 0);
+assert.strictEqual(bridgeCommands.length, 1);
 
 console.log("panel JavaScript smoke tests passed");

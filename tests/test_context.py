@@ -269,6 +269,28 @@ def test_build_context_block_retrieves_source_excerpts(make_config, db_path, tmp
     assert "chain rule" in rendered
 
 
+def test_snapshot_defers_source_indexing_until_background_build(make_config, db_path, tmp_path):
+    folder = tmp_path / "ml"
+    folder.mkdir()
+    (folder / "w03.md").write_text(
+        "# Backprop\nthe chain rule drives backpropagation through the network",
+        encoding="utf-8",
+    )
+    builder, _, index = make_builder(make_config, db_path, deck_sources={"ML": str(folder)})
+    card = FakeCard(question="How does backpropagation work?", answer="...", note=FakeNote())
+
+    snapshot = builder.snapshot_card(card, Side.QUESTION)
+
+    assert index.cache.all_chunks() == []  # no file indexing during GUI snapshot
+    assert snapshot.card_front == "How does backpropagation work?"
+
+    block = builder.build_from_snapshot(snapshot, question_text="backpropagation chain rule")
+
+    assert index.cache.all_chunks()  # indexing happens in the background build
+    assert block.source_excerpts
+    assert block.source_excerpts[0].file_name == "w03.md"
+
+
 def test_build_context_block_respects_max_source_tokens(make_config, db_path, tmp_path):
     folder = tmp_path / "ml"
     folder.mkdir()

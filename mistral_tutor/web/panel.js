@@ -152,7 +152,11 @@ function sendUserMessage() {
   input.disabled = false;
   appendMessage("user", text);
   beginAssistantMessage();
-  pycmdSafe("send:" + text);
+  // Yield once so the browser paints the message and typing indicator before
+  // Python starts history loads, source indexing, and the API request.
+  setTimeout(function () {
+    pycmdSafe("send:" + text);
+  }, 0);
 }
 
 function onStopClicked() {

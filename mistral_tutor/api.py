@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from enum import Enum
-from typing import Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Union
 
 from .config import Config
 
@@ -114,7 +114,10 @@ class RequestMode(str, Enum):
 # ---------------------------------------------------------------------------
 
 try:
-    from aqt.qt import QThread, Signal  # type: ignore
+    # Qt6 exports pyqtSignal, not Signal. Importing the wrong name here used
+    # to select the synchronous test stub below and run HTTP on Anki's GUI
+    # thread, freezing the whole application for the duration of the request.
+    from aqt.qt import QThread, pyqtSignal as Signal  # type: ignore
 
     QT_AVAILABLE = True
 except ImportError:  # outside Anki
@@ -320,21 +323,25 @@ class MistralWorker(QThread):
         self.last_mode: RequestMode = RequestMode.CHAT
         self.last_user_message: str = ""
         self._system_prompt = SYSTEM_PROMPT
-        self._context_block_text = ""
+        self._context_block_text: Union[str, Callable[[], str]] = ""
         self._history: Sequence = []
 
     # -- public API (class diagram) ------------------------------------------
 
     def start_request(
         self,
-        context_block_text: str,
+        context_block_text: Union[str, Callable[[], str]],
         history: Sequence,
         user_message: str,
         mode: RequestMode = RequestMode.CHAT,
         system_prompt: str = SYSTEM_PROMPT,
     ) -> None:
-        """Assemble system prompt + context block + history and start the
-        streaming call on this thread."""
+        """Start the streaming call on this thread.
+
+        ``context_block_text`` may be plain text or a zero-argument callable
+        returning text. A callable is evaluated in ``run()`` so source
+        indexing and context rendering also stay off Anki's GUI thread.
+        """
         self._cancelled = False
         self.last_mode = mode
         self.last_user_message = user_message
@@ -358,8 +365,18 @@ class MistralWorker(QThread):
             )
             return
 
+        context_block_text = self._context_block_text
+        if callable(context_block_text):
+            try:
+                context_block_text = context_block_text()
+            except Exception as exc:
+                self.errorOccurred.emit(
+                    redact_secret(f"Could not prepare card context: {exc}", api_key)
+                )
+                return
+
         messages = build_messages(
-            self._system_prompt, self._context_block_text, self._history,
+            self._system_prompt, context_block_text, self._history,
             self.last_user_message,
         )
         payload = {
