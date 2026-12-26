@@ -415,13 +415,13 @@ class MistralTutorAddOn:
 
     def on_explain(self) -> None:
         """Explain button: storage check first, fixed request only on a miss.
-        Opens the panel if it is closed. No API call on a storage hit."""
+        Expands the panel if it is collapsed. No API call on a storage hit."""
         card = self._current_card()
         if card is None:
             self.panel.set_status("No card under review.")
             return
-        if not self.panel.isVisible():
-            self.panel.toggle()
+        if not self.panel.is_expanded():
+            self.panel.expand()
         side = self.side
         stored = self.explain_storage.get(card.id, side.value)
         if stored is not None:
@@ -437,8 +437,8 @@ class MistralTutorAddOn:
         if card is None:
             self.panel.set_status("No card under review.")
             return
-        if not self.panel.isVisible():
-            self.panel.toggle()
+        if not self.panel.is_expanded():
+            self.panel.expand()
         self._start_explain_request(card, self.side)
 
     def _start_explain_request(self, card, side: Side) -> None:

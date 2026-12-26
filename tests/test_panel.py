@@ -5,7 +5,14 @@ import json
 import pytest
 
 from mistral_tutor import panel
-from mistral_tutor.panel import js_str, parse_pycmd
+from mistral_tutor.panel import (
+    DEFAULT_PANEL_WIDTH,
+    MIN_EXPANDED_WIDTH,
+    STRIP_WIDTH,
+    PanelState,
+    js_str,
+    parse_pycmd,
+)
 
 
 def test_js_str_roundtrips_through_json():
@@ -38,3 +45,60 @@ def test_panel_module_imports_without_qt():
     assert panel.QT_AVAILABLE is False
     with pytest.raises(RuntimeError):
         panel.SidePanel(object())
+
+
+# ---------------------------------------------------------------------------
+# PanelState: the panel is never fully hidden — "closed" = edge strip
+# ---------------------------------------------------------------------------
+
+
+def test_panel_state_starts_collapsed():
+    state = PanelState()
+    assert not state.is_expanded()
+    assert state.target_width() == STRIP_WIDTH
+
+
+def test_panel_state_expand_uses_default_width_initially():
+    state = PanelState()
+    state.expand()
+    assert state.is_expanded()
+    assert state.target_width() == DEFAULT_PANEL_WIDTH
+
+
+def test_panel_state_collapse_remembers_sane_width():
+    state = PanelState()
+    state.expand()
+    state.collapse(current_width=500)
+    assert not state.is_expanded()
+    assert state.target_width() == STRIP_WIDTH
+    state.expand()
+    assert state.target_width() == 500  # restored on expand
+
+
+def test_panel_state_collapse_ignores_accidental_narrow_drag():
+    state = PanelState()
+    state.expand()
+    state.collapse(current_width=MIN_EXPANDED_WIDTH - 1)
+    state.expand()
+    assert state.target_width() == DEFAULT_PANEL_WIDTH  # not the tiny width
+
+
+def test_panel_state_collapse_without_width_keeps_remembered():
+    state = PanelState()
+    state.expand()
+    state.collapse(current_width=480)
+    state.expand()
+    state.collapse()  # no width given (e.g. startup)
+    state.expand()
+    assert state.target_width() == 480
+
+
+def test_panel_state_toggle_alternates_and_remembers_width():
+    state = PanelState()
+    assert state.toggle(current_width=600) is True  # collapsed -> expanded
+    assert state.is_expanded()
+    assert state.toggle(current_width=600) is False  # expanded -> collapsed
+    assert not state.is_expanded()
+    assert state.target_width() == STRIP_WIDTH
+    assert state.toggle() is True  # collapsed -> expanded again
+    assert state.target_width() == 600  # remembered width restored
