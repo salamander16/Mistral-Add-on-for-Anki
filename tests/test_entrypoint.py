@@ -330,3 +330,35 @@ def test_guard_logs_full_traceback_and_returns_none(capsys):
     assert "kaboom" in captured.out
     assert "boom" in captured.out  # function name in the log line
     assert captured.err == ""  # never stderr: Anki turns stderr writes into its error dialog
+
+
+# ---------------------------------------------------------------------------
+# state_did_change: Anki 26.11 supplies plain string states
+# ---------------------------------------------------------------------------
+
+
+def test_state_did_change_keeps_composer_enabled_in_review():
+    calls = []
+    fake = SimpleNamespace(panel=SimpleNamespace(set_idle=lambda: calls.append("idle")))
+
+    MistralTutorAddOn._on_state_did_change(fake, "review", "overview")
+
+    assert calls == []
+
+
+def test_state_did_change_disables_composer_outside_review():
+    calls = []
+    fake = SimpleNamespace(panel=SimpleNamespace(set_idle=lambda: calls.append("idle")))
+
+    MistralTutorAddOn._on_state_did_change(fake, "deckBrowser", "review")
+
+    assert calls == ["idle"]
+
+
+def test_state_did_change_still_accepts_object_states():
+    calls = []
+    fake = SimpleNamespace(panel=SimpleNamespace(set_idle=lambda: calls.append("idle")))
+
+    MistralTutorAddOn._on_state_did_change(fake, SimpleNamespace(state="review"), "overview")
+
+    assert calls == []

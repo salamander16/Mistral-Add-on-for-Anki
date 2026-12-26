@@ -365,7 +365,14 @@ class MistralTutorAddOn:
         self.panel.set_idle()
 
     def _on_state_did_change(self, new_state, old_state) -> None:
-        state_name = getattr(new_state, "state", None) or getattr(new_state, "name", "")
+        # Anki 26.11 passes MainWindowState as a plain string (a Literal such
+        # as "review"). Older/duck-typed callers may pass an object instead;
+        # support both so entering review never disables the composer.
+        state_name = (
+            new_state
+            if isinstance(new_state, str)
+            else getattr(new_state, "state", None) or getattr(new_state, "name", "")
+        )
         if state_name != "review":
             self.panel.set_idle()
 
