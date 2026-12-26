@@ -69,8 +69,13 @@ DB_FILENAME = "mistral_tutor.db"
 def _warn(message: str) -> None:
     """Visible warning on the console (start Anki from a terminal to see
     it). Failures must never be silent — silent excepts made the Tools menu
-    bug undiagnosable."""
-    print(f"Mistral Tutor: {message}", file=sys.stderr)
+    bug undiagnosable.
+
+    Must print to stdout, never stderr: Anki replaces sys.stderr with its
+    own error handler while loading add-ons, and any write to it makes
+    Anki 26.11 show its generic "Anki encountered a problem" dialog at
+    startup (same issue as Migaku-Anki-Addon PR #128)."""
+    print(f"Mistral Tutor: {message}")
 
 
 def _guard(fn):

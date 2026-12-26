@@ -288,7 +288,9 @@ def test_on_first_run_swallows_errors(capsys):
             raise RuntimeError("boom")
 
     MistralTutorAddOn.on_first_run(fake_addon_with_models(BadModels()))  # must not raise
-    assert "could not create note type" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "could not create note type" in captured.out
+    assert captured.err == ""  # Anki hooks stderr: writes there open its error dialog
 
 
 def test_on_error_updates_panel_and_logs_to_console(capsys):
@@ -303,7 +305,9 @@ def test_on_error_updates_panel_and_logs_to_console(capsys):
     MistralTutorAddOn._on_error(fake, "boom")
     assert fake._pending_explain is None
     assert calls == ["finish", ("status", "boom")]
-    assert "boom" in capsys.readouterr().err  # console log for closed panel
+    captured = capsys.readouterr()
+    assert "boom" in captured.out  # console log for closed panel
+    assert captured.err == ""
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +325,8 @@ def test_guard_logs_full_traceback_and_returns_none(capsys):
         raise ValueError("kaboom")
 
     assert _guard(boom)() is None
-    err = capsys.readouterr().err
-    assert "Traceback" in err
-    assert "kaboom" in err
-    assert "boom" in err  # function name in the log line
+    captured = capsys.readouterr()
+    assert "Traceback" in captured.out
+    assert "kaboom" in captured.out
+    assert "boom" in captured.out  # function name in the log line
+    assert captured.err == ""  # never stderr: Anki turns stderr writes into its error dialog
