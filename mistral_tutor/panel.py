@@ -9,6 +9,8 @@ into the page with ``webview.eval()``.
 The panel is never fully hidden: "closed" means collapsed to a thin edge
 strip (``_PanelStrip``) that stays visible at the side of the window.
 Clicking the strip, the toggle shortcut, or Explain expands it again.
+Dragging the panel's edge below a threshold snaps it to the strip, and
+dragging the strip back out snaps it open (``snap_action``).
 
 Qt/Anki imports are guarded so this module imports outside Anki; the pure
 helpers (``js_str``, ``parse_pycmd``, ``PanelState``) are unit-tested there.
@@ -101,6 +103,28 @@ class PanelState:
         return self._expanded_width if self._expanded else STRIP_WIDTH
 
 
+SNAP_COLLAPSE_WIDTH = 100
+"""Drag the expanded panel below this width and it snaps to the strip."""
+
+SNAP_EXPAND_WIDTH = 60
+"""Drag the collapsed strip beyond this width and it snaps open again."""
+
+
+def snap_action(expanded: bool, width: int) -> Optional[str]:
+    """Decide what a drag-resize to ``width`` should do.
+
+    Returns ``"collapse"``, ``"expand"``, or None (keep the current state).
+    The two thresholds differ (hysteresis) so the panel cannot oscillate:
+    a collapsed panel rests at ``STRIP_WIDTH`` and an expanded one never
+    rests below ``SNAP_COLLAPSE_WIDTH``.
+    """
+    if expanded and width < SNAP_COLLAPSE_WIDTH:
+        return "collapse"
+    if not expanded and width > SNAP_EXPAND_WIDTH:
+        return "expand"
+    return None
+
+
 try:
     from aqt.qt import (
         QDockWidget,
@@ -135,10 +159,12 @@ if QT_AVAILABLE:
             self._on_click = on_click
             self._base_palette = QPalette(self.palette())
             self.setObjectName("MistralTutorStrip")
-            self.setFixedWidth(STRIP_WIDTH)
+            self.setMinimumWidth(STRIP_WIDTH)  # stretches while dragging out
             self.setFrameShape(QFrame.Shape.NoFrame)
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip("Mistral Tutor — click to open (or Ctrl+Shift+M)")
+            self.setToolTip(
+                "Mistral Tutor — click or drag to open (or Ctrl+Shift+M)"
+            )
 
             layout = QVBoxLayout(self)
             layout.setContentsMargins(0, 8, 0, 8)
@@ -199,6 +225,13 @@ if QT_AVAILABLE:
             self.current_card_id: Optional[int] = None
             self.current_side: str = "question"
             self._state = PanelState()
+            self._applying = False
+            # Drag-resizes are debounced: the snap happens once the drag
+            # settles, so it never fights the splitter mid-drag.
+            self._snap_timer = QTimer(self)
+            self._snap_timer.setSingleShot(True)
+            self._snap_timer.setInterval(150)
+            self._snap_timer.timeout.connect(self._maybe_snap)
 
             self.setObjectName("MistralTutorSidePanel")
             self.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea)
@@ -263,18 +296,38 @@ if QT_AVAILABLE:
 
         def _apply_state(self) -> None:
             """Sync dock content and geometry with the current PanelState."""
-            expanded = self._state.is_expanded()
-            self._stack.setCurrentWidget(self.web if expanded else self._strip)
-            if expanded:
-                self.setMinimumWidth(MIN_EXPANDED_WIDTH)
-                self.setMaximumWidth(QWIDGETSIZE_MAX)
-            else:
+            self._applying = True
+            try:
+                expanded = self._state.is_expanded()
+                self._stack.setCurrentWidget(self.web if expanded else self._strip)
+                # Constraints stay permissive in both states so the user can
+                # drag the edge; resizeEvent snaps a drag past the thresholds
+                # into a collapse/expand (see snap_action).
                 self.setMinimumWidth(STRIP_WIDTH)
-                self.setMaximumWidth(STRIP_WIDTH)
-            self.setVisible(True)  # the panel is never fully hidden
-            self.mw.resizeDocks(
-                [self], [self._state.target_width()], Qt.Orientation.Horizontal
-            )
+                self.setMaximumWidth(QWIDGETSIZE_MAX)
+                self.setVisible(True)  # the panel is never fully hidden
+                self.mw.resizeDocks(
+                    [self], [self._state.target_width()], Qt.Orientation.Horizontal
+                )
+            finally:
+                self._applying = False
+
+        def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+            """Restart the debounce timer on every drag-resize."""
+            super().resizeEvent(event)
+            if getattr(self, "_snap_timer", None) is None or self._applying:
+                return
+            self._snap_timer.start()
+
+        def _maybe_snap(self) -> None:
+            """Apply snap_action once a drag-resize has settled."""
+            if self._applying:
+                return
+            action = snap_action(self._state.is_expanded(), self.width())
+            if action == "collapse":
+                self.collapse()
+            elif action == "expand":
+                self.expand()
 
         def set_idle(self) -> None:
             """Panel goes idle outside review mode."""

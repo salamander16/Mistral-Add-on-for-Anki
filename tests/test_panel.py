@@ -8,10 +8,13 @@ from mistral_tutor import panel
 from mistral_tutor.panel import (
     DEFAULT_PANEL_WIDTH,
     MIN_EXPANDED_WIDTH,
+    SNAP_COLLAPSE_WIDTH,
+    SNAP_EXPAND_WIDTH,
     STRIP_WIDTH,
     PanelState,
     js_str,
     parse_pycmd,
+    snap_action,
 )
 
 
@@ -102,3 +105,40 @@ def test_panel_state_toggle_alternates_and_remembers_width():
     assert state.target_width() == STRIP_WIDTH
     assert state.toggle() is True  # collapsed -> expanded again
     assert state.target_width() == 600  # remembered width restored
+
+
+# ---------------------------------------------------------------------------
+# snap_action: dragging the edge collapses/expands without ever closing
+# ---------------------------------------------------------------------------
+
+
+def test_snap_collapses_when_expanded_panel_dragged_below_threshold():
+    assert snap_action(expanded=True, width=SNAP_COLLAPSE_WIDTH - 1) == "collapse"
+    assert snap_action(expanded=True, width=10) == "collapse"
+
+
+def test_snap_keeps_expanded_at_or_above_threshold():
+    assert snap_action(expanded=True, width=SNAP_COLLAPSE_WIDTH) is None
+    assert snap_action(expanded=True, width=500) is None
+
+
+def test_snap_expands_when_strip_dragged_beyond_threshold():
+    assert snap_action(expanded=False, width=SNAP_EXPAND_WIDTH + 1) == "expand"
+    assert snap_action(expanded=False, width=300) == "expand"
+
+
+def test_snap_keeps_collapsed_at_or_below_threshold():
+    assert snap_action(expanded=False, width=SNAP_EXPAND_WIDTH) is None
+    assert snap_action(expanded=False, width=STRIP_WIDTH) is None
+
+
+def test_snap_rest_widths_never_trigger_opposite_action():
+    # A collapsed panel rests at STRIP_WIDTH; an expanded one never rests
+    # below SNAP_COLLAPSE_WIDTH — so no oscillation is possible.
+    assert snap_action(expanded=False, width=STRIP_WIDTH) is None
+    state = PanelState()
+    state.expand()
+    state.collapse(current_width=MIN_EXPANDED_WIDTH)
+    state.expand()
+    assert state.target_width() >= SNAP_COLLAPSE_WIDTH
+    assert snap_action(expanded=True, width=state.target_width()) is None
