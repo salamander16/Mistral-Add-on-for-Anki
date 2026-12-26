@@ -25,6 +25,26 @@ from typing import Callable, List, Optional, Tuple
 from .storage import ChatHistoryStorage, ChatMessage, ExplainStorage, StoredExplanation
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+MATHJAX_PATH = os.path.join(WEB_DIR, "vendor", "mathjax", "tex-chtml-full.js")
+
+
+def load_panel_html() -> str:
+    """Build the panel page: panel.html with panel.js and the vendored
+    MathJax bundle inlined into it.
+
+    Inlining (rather than script src) avoids relative-path issues inside
+    the Anki webview and lets math render offline, exactly like Anki's
+    own reviewer — the bundle is the same file Anki ships for cards.
+    """
+    with open(os.path.join(WEB_DIR, "panel.html"), "r", encoding="utf-8") as handle:
+        html = handle.read()
+    with open(os.path.join(WEB_DIR, "panel.js"), "r", encoding="utf-8") as handle:
+        js = handle.read()
+    with open(MATHJAX_PATH, "r", encoding="utf-8") as handle:
+        mathjax = handle.read()
+    return html.replace("/* INLINE_MATHJAX */", mathjax).replace(
+        "/* INLINE_PANEL_JS */", js
+    )
 
 
 def js_str(value: str) -> str:
@@ -162,24 +182,13 @@ if QT_AVAILABLE:
             self.web = AnkiWebView(title="Mistral Tutor")
             self.setWidget(self.web)
             self.web.set_bridge_command(self._on_bridge_command, self)
-            self.web.stdHtml(self._load_html(), context=self)
+            self.web.stdHtml(load_panel_html(), context=self)
 
             self.mw.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self)
             # Start closed (zero width): only the dotted handle is visible.
             # Applied once the main window is shown — resizeDocks needs a
             # visible window to take effect reliably.
             QTimer.singleShot(0, self._apply_state)
-
-        # -- HTML ------------------------------------------------------------
-
-        def _load_html(self) -> str:
-            """Read web/panel.html and inline web/panel.js into it (avoids
-            relative-path issues inside the Anki webview)."""
-            with open(os.path.join(WEB_DIR, "panel.html"), "r", encoding="utf-8") as handle:
-                html = handle.read()
-            with open(os.path.join(WEB_DIR, "panel.js"), "r", encoding="utf-8") as handle:
-                js = handle.read()
-            return html.replace("/* INLINE_PANEL_JS */", js)
 
         # -- public API (class diagram) ---------------------------------------
 

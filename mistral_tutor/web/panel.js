@@ -17,17 +17,47 @@ function escapeHtml(text) {
   return div.innerHTML;
 }
 
+// Placeholder marker for extracted spans (private-use char, so it
+// survives HTML escaping and the newline/bold passes untouched).
+var SPAN = "\uE000";
+
 // Minimal formatting: escape HTML, fenced code blocks, inline code, bold,
-// and newlines. LaTeX ($...$) is left untouched for a future MathJax pass.
+// newlines — and LaTeX math. Math spans (\(...\), \[...\], $$...$$) are
+// extracted BEFORE the other passes so <br>/<strong> insertions cannot
+// split an expression apart; MathJax typesets them once the message is
+// complete (see typesetMath). Code blocks are extracted first so math
+// inside code is never typeset.
 function formatText(text) {
   var escaped = escapeHtml(text);
+  var codeBlocks = [];
+  var math = [];
   escaped = escaped.replace(/```(\w*)\n([\s\S]*?)```/g, function (m, lang, code) {
-    return "<pre><code>" + code + "</code></pre>";
+    codeBlocks.push("<pre><code>" + code + "</code></pre>");
+    return SPAN + "C" + (codeBlocks.length - 1) + SPAN;
+  });
+  // Display math first so inline math nested inside it stays intact.
+  [/\\\[([\s\S]*?)\\\]/g, /\$\$([\s\S]*?)\$\$/g, /\\\(([\s\S]*?)\\\)/g].forEach(function (re) {
+    escaped = escaped.replace(re, function (m) {
+      math.push(m);
+      return SPAN + "M" + (math.length - 1) + SPAN;
+    });
   });
   escaped = escaped.replace(/`([^`]+)`/g, "<code>$1</code>");
   escaped = escaped.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   escaped = escaped.replace(/\n/g, "<br>");
+  escaped = escaped.replace(/\uE000M(\d+)\uE000/g, function (m, i) { return math[+i]; });
+  escaped = escaped.replace(/\uE000C(\d+)\uE000/g, function (m, i) { return codeBlocks[+i]; });
   return escaped;
+}
+
+// Typeset the math in a finished element. Called when messages complete,
+// never per streamed token (that would be slow and split expressions).
+function typesetMath(el) {
+  if (el && window.MathJax && MathJax.typesetPromise) {
+    MathJax.typesetPromise([el]).catch(function (err) {
+      if (window.console) { console.error("MathJax:", err); }
+    });
+  }
 }
 
 function setStatus(text) {
@@ -54,6 +84,7 @@ function appendMessage(role, text) {
   el.appendChild(body);
   messages.appendChild(el);
   messages.scrollTop = messages.scrollHeight;
+  typesetMath(el);
   return el;
 }
 
@@ -74,6 +105,9 @@ function renderToken(text) {
 }
 
 function finishStreaming() {
+  // Typeset once streaming ends (chat message and explanation box).
+  if (currentAssistantEl) { typesetMath(currentAssistantEl); }
+  if (streamingExplanation) { typesetMath(document.getElementById("expl-body")); }
   streaming = false;
   streamingExplanation = false;
   currentAssistantEl = null;
@@ -144,6 +178,7 @@ function showExplanation(side, text) {
   body.dataset.raw = text;
   body.innerHTML = formatText(text);
   box.style.display = "block";
+  typesetMath(body);
   finishStreaming();
 }
 
@@ -169,6 +204,7 @@ function loadConversation(messagesJson, explanationJson) {
       details.appendChild(el);
     });
     document.getElementById("messages").appendChild(details);
+    typesetMath(details);
   }
   var explanation = JSON.parse(explanationJson || "null");
   if (explanation) {

@@ -3,6 +3,23 @@
 <head>
 <meta charset="utf-8">
 <title>Mistral Tutor</title>
+<script>
+// MathJax config — must be set before the bundle (inlined below) loads.
+// Delimiters match what the tutor model emits: \(...\) inline and
+// \[...\] / $$...$$ display. Initial auto-typeset is off; panel.js
+// typesets each message once it is complete (typesetMath).
+window.MathJax = {
+  tex: {
+    inlineMath: [['\\(', '\\)']],
+    displayMath: [['\\[', '\\]'], ['$$', '$$']],
+    processEscapes: true
+  },
+  startup: { typeset: false }
+};
+</script>
+<script>
+/* INLINE_MATHJAX */
+</script>
 <style>
   /* Theme-native styling. Anki injects css/webview.css, which defines
      --fg, --canvas, --canvas-elevated, --canvas-inset, --canvas-code,

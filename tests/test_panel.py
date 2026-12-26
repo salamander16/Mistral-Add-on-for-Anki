@@ -11,6 +11,7 @@ from mistral_tutor.panel import (
     MIN_EXPANDED_WIDTH,
     PanelState,
     js_str,
+    load_panel_html,
     parse_pycmd,
 )
 
@@ -104,3 +105,24 @@ def test_panel_state_sync_width_tracks_manual_drags():
     assert not state.is_expanded()
     state.sync_width(2)
     assert state.is_expanded()
+
+
+# ---------------------------------------------------------------------------
+# load_panel_html: panel.js + MathJax bundle inlined into panel.html
+# ---------------------------------------------------------------------------
+
+
+def test_load_panel_html_inlines_everything():
+    html = load_panel_html()
+    assert "/* INLINE_PANEL_JS */" not in html
+    assert "/* INLINE_MATHJAX */" not in html
+    assert "function formatText" in html  # panel.js inlined
+    assert "function typesetMath" in html  # math helper inlined
+    assert "window.MathJax" in html  # MathJax config present
+    assert len(html) > 1_000_000  # ~1.3 MB MathJax bundle inlined
+
+
+def test_load_panel_html_script_tags_stay_balanced():
+    # The inlined bundle must not contain tags that would truncate the page.
+    html = load_panel_html()
+    assert html.count("<script") == html.count("</script>")
