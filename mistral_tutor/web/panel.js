@@ -64,6 +64,14 @@ function setStatus(text) {
   document.getElementById("status").textContent = text || "";
 }
 
+function updateEmptyState() {
+  var messages = document.getElementById("messages");
+  var explanation = document.getElementById("explanation");
+  var explanationOpen = explanation.style.display === "block";
+  document.getElementById("welcome").hidden =
+    messages.children.length > 0 || explanationOpen;
+}
+
 function setIdle() {
   setStatus("Not reviewing a card right now.");
   document.getElementById("input").disabled = true;
@@ -83,6 +91,7 @@ function appendMessage(role, text) {
   el.appendChild(roleEl);
   el.appendChild(body);
   messages.appendChild(el);
+  updateEmptyState();
   messages.scrollTop = messages.scrollHeight;
   typesetMath(el);
   return el;
@@ -122,6 +131,7 @@ function beginExplanationStream(side) {
   body.dataset.raw = "";
   body.innerHTML = "";
   box.style.display = "block";
+  updateEmptyState();
   streamingExplanation = true;
 }
 
@@ -178,12 +188,14 @@ function showExplanation(side, text) {
   body.dataset.raw = text;
   body.innerHTML = formatText(text);
   box.style.display = "block";
+  updateEmptyState();
   typesetMath(body);
   finishStreaming();
 }
 
 function hideExplanation() {
   document.getElementById("explanation").style.display = "none";
+  updateEmptyState();
 }
 
 function loadConversation(messagesJson, explanationJson) {
@@ -210,5 +222,6 @@ function loadConversation(messagesJson, explanationJson) {
   if (explanation) {
     showExplanation(explanation.side, explanation.text);
   }
+  updateEmptyState();
   setStatus("");
 }
