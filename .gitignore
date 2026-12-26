@@ -1,0 +1,18 @@
+# Local secrets — never commit (see design doc §5)
+secrets.json
+.env
+*.pem
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Anki runtime artifacts and vendored wheels (local only, never commit)
+mistral_tutor/meta.json
+mistral_tutor/*.db
+mistral_tutor/vendor/*
+!mistral_tutor/vendor/README.md
+
+# Coverage data
+.coverage

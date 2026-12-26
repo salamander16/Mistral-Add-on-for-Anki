@@ -1,0 +1,541 @@
+"""Mistral Tutor — Anki add-on entry point (design doc section 2 / section 6).
+
+Wires together the components from the class diagram:
+
+- registers the reviewer hooks (R1),
+- sets up the toolbar Explain button and the Ctrl+Shift+M / Ctrl+Shift+E
+  shortcuts (R1, R3),
+- owns the SidePanel, ContextBuilder, MistralWorker, SourceIndex and the
+  three storage classes,
+- implements the Explain flow: storage check first, fixed API request only
+  on a miss; Regenerate forces one fresh request (R3),
+- creates the "Mistral Tutor Basic" template note type on first run (R4).
+
+The whole module is import-safe outside Anki (all aqt imports are guarded)
+so the package can be smoke-tested and scanned without an Anki runtime.
+"""
+
+from __future__ import annotations
+
+import functools
+import os
+import sys
+import traceback
+from typing import Optional, Tuple
+
+from .api import (  # noqa: E402
+    EXPLAIN_REQUEST_ANSWER,
+    EXPLAIN_REQUEST_QUESTION,
+    MistralWorker,
+    RequestMode,
+)
+from .config import Config, SettingsDialog  # noqa: E402
+from .context import ContextBuilder, Side  # noqa: E402
+from .panel import SidePanel  # noqa: E402
+from .sources import SourceIndex  # noqa: E402
+from .storage import (  # noqa: E402
+    ChatHistoryStorage,
+    ChatMessage,
+    ExplainStorage,
+    SourceCache,
+)
+
+try:
+    from aqt import gui_hooks, mw  # type: ignore
+    from aqt.qt import QAction, QKeySequence, QShortcut  # type: ignore
+
+    ANKI_AVAILABLE = True
+except ImportError:  # pragma: no cover - outside Anki
+    gui_hooks = None
+    mw = None
+    QAction = QKeySequence = QShortcut = None
+    ANKI_AVAILABLE = False
+
+# Bundled third-party wheels (keyring, pypdf, python-pptx, python-docx) are
+# vendored in vendor/ because Anki uses its own Python interpreter. They go
+# on sys.path ONLY inside Anki: outside Anki (tests, scripts) the system
+# Python environment is used, so wheels built for Anki's Python version
+# cannot break local tooling (e.g. cp313 wheels under a cp314 interpreter).
+if ANKI_AVAILABLE:
+    _VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+    if os.path.isdir(_VENDOR_DIR) and _VENDOR_DIR not in sys.path:
+        sys.path.insert(0, _VENDOR_DIR)
+
+NOTE_TYPE_NAME = "Mistral Tutor Basic"
+NOTE_TYPE_FIELDS = ("Front", "Back", "Sources")
+DB_FILENAME = "mistral_tutor.db"
+
+
+def _warn(message: str) -> None:
+    """Visible warning on the console (start Anki from a terminal to see
+    it). Failures must never be silent — silent excepts made the Tools menu
+    bug undiagnosable.
+
+    Must print to stdout, never stderr: Anki replaces sys.stderr with its
+    own error handler while loading add-ons, and any write to it makes
+    Anki 26.11 show its generic "Anki encountered a problem" dialog at
+    startup (same issue as Migaku-Anki-Addon PR #128)."""
+    print(f"Mistral Tutor: {message}")
+
+
+def _guard(fn):
+    """Wrap an Anki-facing callback so an exception logs a full traceback
+    to the console instead of surfacing as an opaque error dialog."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            _warn(f"error in {getattr(fn, '__name__', fn)}:\n{traceback.format_exc()}")
+        return None
+
+    return wrapper
+
+
+def _find_tools_menu(mw):
+    """Locate Anki's Tools menu across versions and return it, or None.
+
+    Current Anki exposes it as ``mw.form.menuTools`` (official add-on docs);
+    some versions expose ``mw.menuTools`` directly. As a last resort the
+    menu bar is searched for a menu whose title contains "tools"."""
+    for candidate in (
+        getattr(getattr(mw, "form", None), "menuTools", None),
+        getattr(mw, "menuTools", None),
+    ):
+        if candidate is not None and hasattr(candidate, "addAction"):
+            return candidate
+    try:
+        for action in mw.menuBar().actions():
+            menu = action.menu()
+            if (
+                menu is not None
+                and hasattr(menu, "addAction")
+                and "tools" in (action.text() or "").lower()
+            ):
+                return menu
+    except Exception:
+        pass
+    return None
+
+
+def _make_explain_link(toolbar, on_explain) -> str:
+    """Build the toolbar Explain link (Anki 26.11+ create_link API).
+
+    create_link(cmd, label, func, tip=None, id=None) returns an HTML link
+    that fires pycmd(cmd) on click, with func as the handler."""
+    return toolbar.create_link(
+        "mistral_tutor_explain",
+        "Explain",
+        on_explain,
+        tip="Explain this card with Mistral Tutor (Ctrl+Shift+E)",
+        id="mistral_tutor_explain",
+    )
+
+
+def _register_toolbar_hook(hooks, on_links, on_init, warn) -> bool:
+    """Register the top-toolbar hook across Anki versions.
+
+    Anki 26.11+ exposes ``top_toolbar_did_init_links(links, toolbar)``;
+    older versions expose ``top_toolbar_did_init_append(toolbar)`` (removed
+    in 26.11). Returns True when a hook was registered."""
+    new_hook = getattr(hooks, "top_toolbar_did_init_links", None)
+    if new_hook is not None:
+        try:
+            new_hook.append(on_links)
+            return True
+        except Exception as exc:
+            warn(f"could not register top_toolbar_did_init_links: {exc}")
+    old_hook = getattr(hooks, "top_toolbar_did_init_append", None)
+    if old_hook is not None:
+        try:
+            old_hook.append(on_init)
+            return True
+        except Exception as exc:
+            warn(f"could not register top_toolbar_did_init_append: {exc}")
+    return False
+
+
+def _register_profile_open_hook(hooks, handler, warn) -> bool:
+    """Register ``handler`` for ``profile_did_open`` (fires when a
+    collection is opened or switched). Returns True when registered."""
+    hook = getattr(hooks, "profile_did_open", None)
+    if hook is None:
+        return False
+    try:
+        hook.append(handler)
+        return True
+    except Exception as exc:
+        warn(f"could not register profile_did_open: {exc}")
+        return False
+
+
+def _register_config_action(mw, module: str, fn, warn) -> bool:
+    """Register ``fn`` as the add-ons list "Config" button action (Anki's
+    setConfigAction API, verified on 26.11). Without this, the Config
+    button errors for add-ons that have no config action. Returns True on
+    success."""
+    try:
+        mw.addonManager.setConfigAction(module, fn)
+        return True
+    except Exception as exc:
+        warn(f"could not register config action: {exc}")
+        return False
+
+
+class MistralTutorAddOn:
+    """The controller that wires everything together when the add-on loads.
+    It is the only class that knows all the others (class diagram 3.1)."""
+
+    def __init__(self, mw):
+        self.mw = mw
+        # Diagnostic: visible when Anki is started from a terminal; tells us
+        # which Python the add-on actually runs on (matters for vendor/ wheels).
+        _warn(f"add-on loaded on Python {sys.version.split()[0]}")
+        self._addon_folder = os.path.dirname(os.path.abspath(__file__))
+        try:
+            self._addon_folder = mw.addonManager.addonFolder(__name__)
+        except Exception:
+            pass
+        self._db_path = os.path.join(self._addon_folder, DB_FILENAME)
+
+        # Config (section 5). The API key is never part of this config.
+        try:
+            config_values = mw.addonManager.getConfig(__name__)
+        except Exception:
+            config_values = None
+        self.config = Config(values=config_values)
+
+        # Storage (one shared SQLite database in the add-on folder).
+        self.history_storage = ChatHistoryStorage(self._db_path)
+        self.explain_storage = ExplainStorage(self._db_path)
+        self.source_cache = SourceCache(self._db_path)
+
+        # Core logic.
+        self.source_index = SourceIndex(self.source_cache)
+        self.context_builder = ContextBuilder(
+            self.config,
+            self.source_index,
+            deck_name_resolver=self._deck_name,
+        )
+        self.worker = MistralWorker(self.config)
+
+        # UI.
+        self.panel = SidePanel(
+            mw,
+            history_storage=self.history_storage,
+            explain_storage=self.explain_storage,
+            on_user_message=_guard(self.on_user_message),
+            on_regenerate=_guard(self.on_regenerate),
+            on_stop=_guard(self.on_stop),
+            on_settings=_guard(self.open_settings),
+        )
+
+        # Reviewer state.
+        self.side: Side = Side.QUESTION
+        self._pending_explain: Optional[Tuple[int, Side]] = None
+
+        self._connect_worker_signals()
+        self.register_hooks()
+        self.setup_toolbar_and_shortcuts()
+        # Add-ons list "Config" button -> our settings dialog (Anki's
+        # setConfigAction API). Also ship config.json with the defaults so
+        # getConfig()/the Config button have a valid base configuration.
+        _register_config_action(self.mw, __name__, _guard(self.open_settings), _warn)
+        # First-run setup needs an open collection: mw.col is None while
+        # add-ons load (Anki opens the profile afterwards), so defer to
+        # profile_did_open. Without that hook, run immediately (the col
+        # guard inside on_first_run makes that a safe no-op).
+        if not _register_profile_open_hook(gui_hooks, _guard(self.on_first_run), _warn):
+            self.on_first_run()
+        _warn("initialized OK")
+
+    # -- Anki helpers ---------------------------------------------------------
+
+    def _deck_name(self, card) -> str:
+        try:
+            return self.mw.col.decks.name(card.did)
+        except Exception:
+            return ""
+
+    def _current_card(self):
+        reviewer = getattr(self.mw, "reviewer", None)
+        return getattr(reviewer, "card", None) if reviewer is not None else None
+
+    # -- wiring ---------------------------------------------------------------
+
+    def _connect_worker_signals(self) -> None:
+        self.worker.tokenReceived.connect(_guard(self._on_token))
+        self.worker.requestFinished.connect(_guard(self._on_request_finished))
+        self.worker.errorOccurred.connect(_guard(self._on_error))
+        self.worker.retryNotice.connect(_guard(self._on_retry_notice))
+
+    def register_hooks(self) -> None:
+        """Subscribe to the reviewer hooks (R1)."""
+        gui_hooks.reviewer_did_show_question.append(_guard(self.on_show_question))
+        gui_hooks.reviewer_did_show_answer.append(_guard(self.on_show_answer))
+        gui_hooks.reviewer_will_end.append(_guard(self.on_reviewer_will_end))
+        # Fallback for leaving review mode (R1).
+        gui_hooks.state_did_change.append(_guard(self._on_state_did_change))
+
+    def setup_toolbar_and_shortcuts(self) -> None:
+        """Toolbar Explain button plus Ctrl+Shift+M (toggle panel) and
+        Ctrl+Shift+E (Explain), both configurable (R1, R3)."""
+        # Shortcuts on the main window.
+        try:
+            self._toggle_shortcut = QShortcut(QKeySequence(self.config.toggle_shortcut), self.mw)
+            self._toggle_shortcut.activated.connect(_guard(self.toggle_panel))
+            self._explain_shortcut = QShortcut(QKeySequence(self.config.explain_shortcut), self.mw)
+            self._explain_shortcut.activated.connect(_guard(self.on_explain))
+        except Exception as exc:
+            _warn(f"could not register shortcuts: {exc}")
+
+        # Tools menu entries. The menu lives at mw.form.menuTools on current
+        # Anki; other versions expose it differently, so search the
+        # candidates and warn loudly when none is found.
+        menu = _find_tools_menu(self.mw)
+        if menu is None:
+            _warn(
+                "could not find the Tools menu; menu entries unavailable. "
+                "Use the Settings button in the panel header, or the shortcuts."
+            )
+        else:
+            for label, handler in (
+                ("Mistral Tutor: Toggle panel", self.toggle_panel),
+                ("Mistral Tutor: Explain card", self.on_explain),
+                ("Mistral Tutor: Settings", self.open_settings),
+            ):
+                try:
+                    action = QAction(label, self.mw)
+                    action.triggered.connect(_guard(handler))
+                    menu.addAction(action)
+                except Exception as exc:
+                    _warn(f"could not add menu entry {label!r}: {exc}")
+
+        # Top toolbar button. The hook API changed in Anki 26.11:
+        # - 26.11+: top_toolbar_did_init_links(links, toolbar), with links
+        #   built by toolbar.create_link(cmd, label, func, tip, id)
+        # - older: top_toolbar_did_init_append(toolbar) + add_button(...)
+        # Register whichever exists; if neither does, the Tools menu
+        # entries, shortcuts and panel button still work.
+        if not _register_toolbar_hook(
+            gui_hooks, _guard(self._on_top_toolbar_links), _guard(self._on_top_toolbar_init), _warn
+        ):
+            _warn(
+                "no supported top-toolbar hook found; "
+                "use Ctrl+Shift+E, the Tools menu, or the panel button"
+            )
+
+    def _on_top_toolbar_links(self, links, toolbar) -> None:
+        """Anki 26.11+ hook: append an HTML link built by create_link()."""
+        try:
+            links.append(_make_explain_link(toolbar, self.on_explain))
+        except Exception as exc:
+            _warn(f"could not add toolbar link: {exc}; use Ctrl+Shift+E or the Tools menu")
+
+    def _on_top_toolbar_init(self, toolbar) -> None:
+        """Pre-26.11 hook: toolbar.add_button(...) (signature has varied)."""
+        try:
+            toolbar.add_button(
+                icon=None,
+                label="Explain",
+                tip="Explain this card with Mistral Tutor (Ctrl+Shift+E)",
+                cmd=lambda tb=toolbar: self.on_explain(),
+                id="mistral_tutor_explain",
+            )
+            return
+        except Exception:
+            pass
+        try:
+            toolbar.add_button(None, "Explain", "Explain this card", self.on_explain, "mistral_tutor_explain")
+        except Exception as exc:
+            _warn(f"could not add toolbar button: {exc}; use Ctrl+Shift+E or the Tools menu")
+
+    # -- reviewer hooks (flow A, R1) -------------------------------------------
+
+    def on_show_question(self, card) -> None:
+        self.side = Side.QUESTION
+        self.panel.load_conversation(card.id, Side.QUESTION.value)
+
+    def on_show_answer(self, card) -> None:
+        self.side = Side.ANSWER
+        self.panel.load_conversation(card.id, Side.ANSWER.value)
+
+    def on_reviewer_will_end(self) -> None:
+        self.panel.set_idle()
+
+    def _on_state_did_change(self, new_state, old_state) -> None:
+        state_name = getattr(new_state, "state", None) or getattr(new_state, "name", "")
+        if state_name != "review":
+            self.panel.set_idle()
+
+    # -- panel / toolbar actions ------------------------------------------------
+
+    def toggle_panel(self) -> None:
+        self.panel.toggle()
+
+    def on_stop(self) -> None:
+        self.worker.cancel()
+
+    def open_settings(self) -> bool:
+        """Open the settings dialog. Returns True when settings were saved.
+        Also registered as the add-ons list Config button action."""
+        def _save(values) -> None:
+            try:
+                self.mw.addonManager.writeConfig(__name__, values)
+            except Exception as exc:
+                _warn(f"could not save config: {exc}")
+
+        dialog = SettingsDialog(self.mw, self.config, on_save=_save)
+        return bool(dialog.exec())
+
+    # -- chat flow (flow B, R2) --------------------------------------------------
+
+    def on_user_message(self, text: str) -> None:
+        card = self._current_card()
+        if card is None:
+            self.panel.set_status("No card under review.")
+            return
+        # Load history BEFORE appending the new message so it is not
+        # replayed twice; the new message goes in as the final user turn.
+        history = self.history_storage.load(card.id, self.config.max_history_turns)
+        self.history_storage.append(card.id, ChatMessage(role="user", content=text))
+        self.panel.set_status("Indexing sources and contacting Mistral…")
+        # First-use source indexing happens here (cached afterwards); the
+        # API call itself runs on the worker thread so Anki never freezes.
+        block = self.context_builder.build_context_block(card, self.side, question_text=text)
+        self.worker.start_request(
+            context_block_text=block.render(),
+            history=history,
+            user_message=text,
+            mode=RequestMode.CHAT,
+        )
+
+    # -- Explain flow (flow C, R3) ------------------------------------------------
+
+    def on_explain(self) -> None:
+        """Explain button: storage check first, fixed request only on a miss.
+        Expands the panel if it is collapsed. No API call on a storage hit."""
+        card = self._current_card()
+        if card is None:
+            self.panel.set_status("No card under review.")
+            return
+        if not self.panel.is_expanded():
+            self.panel.expand()
+        side = self.side
+        stored = self.explain_storage.get(card.id, side.value)
+        if stored is not None:
+            # Served locally; no API call at all (R3).
+            self.panel.show_explanation(side.value, stored.text)
+            return
+        self._start_explain_request(card, side)
+
+    def on_regenerate(self) -> None:
+        """Regenerate control next to a stored explanation: force one fresh
+        API request; the stored copy for this card and side is overwritten."""
+        card = self._current_card()
+        if card is None:
+            self.panel.set_status("No card under review.")
+            return
+        if not self.panel.is_expanded():
+            self.panel.expand()
+        self._start_explain_request(card, self.side)
+
+    def _start_explain_request(self, card, side: Side) -> None:
+        request_text = (
+            EXPLAIN_REQUEST_QUESTION if side is Side.QUESTION else EXPLAIN_REQUEST_ANSWER
+        )
+        self._pending_explain = (card.id, side)
+        self.panel.set_status("Generating explanation…")
+        block = self.context_builder.build_context_block(card, side, question_text=request_text)
+        self.panel.begin_explanation_stream(side.value)
+        self.worker.start_request(
+            context_block_text=block.render(),
+            history=[],
+            user_message=request_text,
+            mode=RequestMode.EXPLAIN,
+        )
+
+    # -- worker signal handlers ----------------------------------------------------
+
+    def _on_token(self, chunk: str) -> None:
+        if self.worker.last_mode is RequestMode.EXPLAIN:
+            self.panel.append_explanation_token(chunk)
+        else:
+            self.panel.append_token(chunk)
+
+    def _on_request_finished(self, full_text: str) -> None:
+        mode = self.worker.last_mode
+        if mode is RequestMode.EXPLAIN:
+            pending = self._pending_explain
+            self._pending_explain = None
+            if pending is not None and full_text.strip():
+                card_id, side = pending
+                # Generated once, then stored; later presses are served
+                # locally. Regenerate overwrites via put().
+                self.explain_storage.put(card_id, side.value, full_text)
+                self.panel.show_explanation(side.value, full_text)
+            else:
+                self.panel.finish_streaming()
+            return
+        # CHAT: persist the assistant reply next to the stored user message.
+        card = self._current_card()
+        if card is not None and full_text.strip():
+            self.history_storage.append(card.id, ChatMessage(role="assistant", content=full_text))
+        self.panel.finish_streaming()
+
+    def _on_error(self, message: str) -> None:
+        self._pending_explain = None
+        self.panel.finish_streaming()
+        self.panel.set_status(message)
+        # Also log to the console: the panel may be closed, and silent
+        # failures are hard to debug. Messages are already redacted of the
+        # API key by the worker.
+        _warn(message)
+
+    def _on_retry_notice(self, attempt: int) -> None:
+        self.panel.set_status(
+            f"Mistral rate limit hit; retrying (attempt {attempt})…"
+        )
+
+    # -- first run (flow D, R4 / section 9.2) ----------------------------------------
+
+    def on_first_run(self) -> None:
+        """Create the dedicated "Mistral Tutor Basic" template note type
+        (Front, Back, Sources). No existing note type is modified.
+
+        Deferred to profile_did_open because mw.col is None while add-ons
+        load; idempotent, so safe to run on every profile open/switch."""
+        col = getattr(self.mw, "col", None)
+        if col is None:
+            return  # no collection open yet; profile_did_open will call us
+        try:
+            models = col.models
+            if models.by_name(NOTE_TYPE_NAME) is not None:
+                return
+            note_type = models.new(NOTE_TYPE_NAME)
+            for field_name in NOTE_TYPE_FIELDS:
+                new_field = getattr(models, "new_field", None) or getattr(models, "newField")
+                models.add_field(note_type, new_field(field_name))
+            new_template = getattr(models, "new_template", None) or getattr(models, "newTemplate")
+            template = new_template("Card 1")
+            template["qfmt"] = "{{Front}}"
+            template["afmt"] = "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"
+            models.add_template(note_type, template)
+            add = getattr(models, "add_dict", None) or getattr(models, "add")
+            add(note_type)
+        except Exception as exc:
+            _warn(f"could not create note type: {exc}")
+
+
+_addon: Optional[MistralTutorAddOn] = None
+
+
+if ANKI_AVAILABLE:
+    try:
+        _addon = MistralTutorAddOn(mw)
+    except Exception:
+        # Never fail silently at load: Anki shows a dialog, and we also
+        # print the full traceback so it can be copied from the terminal.
+        _warn("add-on failed to load:\n" + traceback.format_exc())
+        _addon = None

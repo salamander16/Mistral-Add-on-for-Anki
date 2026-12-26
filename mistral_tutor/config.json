@@ -1,0 +1,14 @@
+{
+  "model": "mistral-small-latest",
+  "temperature": 0.3,
+  "deck_sources": {
+    "Machine Learning": "~/Documents/courses/machine-learning/",
+    "Secure Software*": "~/Documents/courses/secure-software/"
+  },
+  "note_source_field": "Sources",
+  "max_source_tokens": 6000,
+  "max_history_turns": 6,
+  "toggle_shortcut": "Ctrl+Shift+M",
+  "explain_shortcut": "Ctrl+Shift+E",
+  "send_card_on_grade_help": true
+}
